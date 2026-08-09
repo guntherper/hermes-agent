@@ -258,7 +258,10 @@ def _read_referenced_script(path: Path) -> tuple[Optional[str], bool]:
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
     try:
         descriptor = os.open(path, flags)
-    except OSError:
+    except (OSError, ValueError):
+        # OSError: unreadable/long paths. ValueError: embedded NUL byte in
+        # the path itself (a binary's decoded contents tokenized as a path,
+        # #76762). A guarded path must never crash the guard.
         return None, False
     try:
         metadata = os.fstat(descriptor)
