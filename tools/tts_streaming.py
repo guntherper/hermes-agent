@@ -454,8 +454,12 @@ class XAIStreamer(StreamingTTSProvider):
             self.section.get("streaming_url") or "wss://api.x.ai/v1/tts"
         ).strip()
 
+        # websockets 15: additional_headers is the handshake kwarg.
+        # extra_headers is forwarded to loop.create_connection and raises
+        # TypeError on Python 3.11.
         async with websockets.connect(
-            ws_url, extra_headers={"Authorization": f"Bearer {api_key}"}
+            ws_url,
+            additional_headers={"Authorization": f"Bearer {api_key}"},
         ) as ws:
             await ws.send(_json.dumps({
                 "text": text,

@@ -212,6 +212,67 @@ def test_xai_available_uses_oauth_credential_resolver(monkeypatch):
 # ── xAI WebSocket bridge ─────────────────────────────────────────────────
 
 
+def test_xai_ws_connect_does_not_forward_extra_headers_to_create_connection(monkeypatch):
+    """websockets 15 forwards unknown kwargs to loop.create_connection.
+
+    extra_headers on connect() becomes TypeError on Python 3.11:
+    BaseEventLoop.create_connection() got an unexpected keyword argument
+    'extra_headers'. Handshake headers belong on additional_headers.
+    """
+    import asyncio
+    import json
+    import types
+
+    captured = {}
+
+    class _FakeWS:
+        def __init__(self):
+            self._messages = [b"\x00\x01pcm", "done"]
+
+        async def send(self, _data):
+            return None
+
+        async def recv(self):
+            if not self._messages:
+                raise RuntimeError("no more frames")
+            return self._messages.pop(0)
+
+    class _FakeConnect:
+        def __init__(self, url, **kwargs):
+            captured["url"] = url
+            captured["kwargs"] = kwargs
+
+        async def __aenter__(self):
+            # Mirror websockets 15: leftover kwargs go to create_connection.
+            if "extra_headers" in captured["kwargs"]:
+                raise TypeError(
+                    "BaseEventLoop.create_connection() got an unexpected "
+                    "keyword argument 'extra_headers'"
+                )
+            return _FakeWS()
+
+        async def __aexit__(self, *_exc):
+            return False
+
+    fake_ws = types.ModuleType("websockets")
+    fake_ws.connect = _FakeConnect
+    monkeypatch.setitem(sys.modules, "websockets", fake_ws)
+
+    fake_xai = types.ModuleType("tools.xai_http")
+    fake_xai.resolve_xai_http_credentials = lambda: {"api_key": "xai-test-key"}
+    monkeypatch.setitem(sys.modules, "tools.xai_http", fake_xai)
+
+    streamer = ts.XAIStreamer({}, {})
+    frames = asyncio.run(streamer._drain_async("Eerste zin."))
+
+    assert "extra_headers" not in captured["kwargs"]
+    headers = captured["kwargs"]["additional_headers"]
+    assert headers["Authorization"] == "Bearer xai-test-key"
+    assert json.dumps(captured["kwargs"]).count("xai-test-key") == 1
+    assert frames == [b"\x00\x01pcm"]
+    assert captured["url"] == "wss://api.x.ai/v1/tts"
+
+
 # ── 16 MiB per-sentence stream cap ───────────────────────────────────────
 
 
