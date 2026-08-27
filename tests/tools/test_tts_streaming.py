@@ -199,10 +199,10 @@ def test_xai_available_uses_oauth_credential_resolver(monkeypatch):
     import types
 
     fake = types.ModuleType("tools.xai_http")
-    fake.resolve_xai_http_credentials = lambda: {"api_key": "xai-key"}
+    fake.resolve_xai_http_credentials = lambda **_kw: {"api_key": "xai-key"}
     monkeypatch.setitem(sys.modules, "tools.xai_http", fake)
     assert ts.XAIStreamer.available() is True
-    fake.resolve_xai_http_credentials = lambda: {"api_key": ""}
+    fake.resolve_xai_http_credentials = lambda **_kw: {"api_key": ""}
     assert ts.XAIStreamer.available() is False
 
 
@@ -218,19 +218,31 @@ def test_xai_ws_connect_does_not_forward_extra_headers_to_create_connection(monk
     extra_headers on connect() becomes TypeError on Python 3.11:
     BaseEventLoop.create_connection() got an unexpected keyword argument
     'extra_headers'. Handshake headers belong on additional_headers.
+
+    Official xAI streaming TTS configures voice/codec via query params and
+    speaks ``text.delta`` / ``text.done``; audio arrives as ``audio.delta``.
     """
     import asyncio
+    import base64
     import json
     import types
+    from urllib.parse import parse_qs, urlparse
 
-    captured = {}
+    captured = {"sent": []}
+    pcm = b"\x00\x01pcm"
 
     class _FakeWS:
         def __init__(self):
-            self._messages = [b"\x00\x01pcm", "done"]
+            self._messages = [
+                json.dumps({
+                    "type": "audio.delta",
+                    "delta": base64.b64encode(pcm).decode("ascii"),
+                }),
+                json.dumps({"type": "audio.done"}),
+            ]
 
-        async def send(self, _data):
-            return None
+        async def send(self, data):
+            captured["sent"].append(data)
 
         async def recv(self):
             if not self._messages:
@@ -259,18 +271,156 @@ def test_xai_ws_connect_does_not_forward_extra_headers_to_create_connection(monk
     monkeypatch.setitem(sys.modules, "websockets", fake_ws)
 
     fake_xai = types.ModuleType("tools.xai_http")
-    fake_xai.resolve_xai_http_credentials = lambda: {"api_key": "xai-test-key"}
+    fake_xai.resolve_xai_http_credentials = lambda **_kw: {"api_key": "xai-test-key"}
+    fake_xai.hermes_xai_user_agent = lambda: "hermes-test"
     monkeypatch.setitem(sys.modules, "tools.xai_http", fake_xai)
 
-    streamer = ts.XAIStreamer({}, {})
+    streamer = ts.XAIStreamer({}, {"voice_id": "eve", "language": "en"})
     frames = asyncio.run(streamer._drain_async("Eerste zin."))
 
     assert "extra_headers" not in captured["kwargs"]
     headers = captured["kwargs"]["additional_headers"]
     assert headers["Authorization"] == "Bearer xai-test-key"
     assert json.dumps(captured["kwargs"]).count("xai-test-key") == 1
-    assert frames == [b"\x00\x01pcm"]
-    assert captured["url"] == "wss://api.x.ai/v1/tts"
+    assert frames == [pcm]
+    parsed = urlparse(captured["url"])
+    assert parsed.scheme == "wss"
+    assert parsed.netloc == "api.x.ai"
+    assert parsed.path == "/v1/tts"
+    query = {k: v[-1] for k, v in parse_qs(parsed.query).items()}
+    assert query["language"] == "en"
+    assert query["voice"] == "eve"
+    assert query["codec"] == "pcm"
+    assert "xai-test-key" not in captured["url"]
+    sent = [json.loads(item) for item in captured["sent"]]
+    assert sent[0] == {"type": "text.delta", "delta": "Eerste zin."}
+    assert sent[1] == {"type": "text.done"}
+
+
+def test_xai_ws_maps_unsupported_language_to_auto(monkeypatch):
+    """Dutch ``nl`` is valid on HTTP TTS but not in the WS language enum."""
+    import asyncio
+    import json
+    import types
+    from urllib.parse import parse_qs, urlparse
+
+    captured = {}
+
+    class _FakeWS:
+        def __init__(self):
+            self._messages = [json.dumps({"type": "audio.done"})]
+
+        async def send(self, _data):
+            return None
+
+        async def recv(self):
+            if not self._messages:
+                raise RuntimeError("no more frames")
+            return self._messages.pop(0)
+
+    class _FakeConnect:
+        def __init__(self, url, **kwargs):
+            captured["url"] = url
+            captured["kwargs"] = kwargs
+
+        async def __aenter__(self):
+            return _FakeWS()
+
+        async def __aexit__(self, *_exc):
+            return False
+
+    fake_ws = types.ModuleType("websockets")
+    fake_ws.connect = _FakeConnect
+    monkeypatch.setitem(sys.modules, "websockets", fake_ws)
+
+    fake_xai = types.ModuleType("tools.xai_http")
+    fake_xai.resolve_xai_http_credentials = lambda **_kw: {"api_key": "xai-test-key"}
+    fake_xai.hermes_xai_user_agent = lambda: "hermes-test"
+    monkeypatch.setitem(sys.modules, "tools.xai_http", fake_xai)
+
+    streamer = ts.XAIStreamer({}, {"voice_id": "eve", "language": "nl"})
+    asyncio.run(streamer._drain_async("Eerste zin."))
+    query = parse_qs(urlparse(captured["url"]).query)
+    assert query["language"] == ["auto"]
+    assert query["voice"] == ["eve"]
+
+
+def test_xai_ws_http_400_falls_back_to_http_pcm(monkeypatch):
+    """Production xAI handshake can still 400; play the sentence via HTTP TTS.
+
+    Whole-file POST /v1/tts already works for Gunther. Per-clause HTTP PCM
+    is sentence-by-sentence streaming without a working WebSocket.
+    """
+    import json
+    import types
+
+    captured = {"http": None}
+
+    class _RejectConnect:
+        def __init__(self, url, **kwargs):
+            captured["ws_url"] = url
+            captured["ws_kwargs"] = kwargs
+
+        async def __aenter__(self):
+            err = RuntimeError("server rejected WebSocket connection: HTTP 400")
+            err.response = types.SimpleNamespace(
+                status_code=400,
+                body=b'{"error":"missing language"}',
+            )
+            raise err
+
+        async def __aexit__(self, *_exc):
+            return False
+
+    class _Resp:
+        def raise_for_status(self):
+            return None
+
+        def iter_content(self, chunk_size=4096):
+            yield b"\x11\x22pcm"
+
+        def close(self):
+            pass
+
+    def fake_post(url, **kwargs):
+        captured["http"] = {
+            "url": url,
+            "json": kwargs.get("json"),
+            "headers": dict(kwargs.get("headers") or {}),
+        }
+        return _Resp()
+
+    fake_ws = types.ModuleType("websockets")
+    fake_ws.connect = _RejectConnect
+    monkeypatch.setitem(sys.modules, "websockets", fake_ws)
+
+    fake_xai = types.ModuleType("tools.xai_http")
+    fake_xai.resolve_xai_http_credentials = lambda **_kw: {
+        "api_key": "xai-test-key",
+        "provider": "xai",
+        "base_url": "https://api.x.ai/v1",
+    }
+    fake_xai.hermes_xai_user_agent = lambda: "hermes-test"
+    monkeypatch.setitem(sys.modules, "tools.xai_http", fake_xai)
+
+    import requests as requests_mod
+    monkeypatch.setattr(requests_mod, "post", fake_post)
+
+    streamer = ts.XAIStreamer({}, {"voice_id": "eve", "language": "nl"})
+    frames = list(streamer.stream("Eerste zin."))
+
+    assert frames == [b"\x11\x22pcm"]
+    http = captured["http"]
+    assert http is not None
+    assert http["url"] == "https://api.x.ai/v1/tts"
+    assert http["json"]["text"] == "Eerste zin."
+    assert http["json"]["voice_id"] == "eve"
+    assert http["json"]["language"] == "nl"
+    assert http["json"]["output_format"]["codec"] == "pcm"
+    assert http["headers"]["Authorization"] == "Bearer xai-test-key"
+    # Secrets stay out of the JSON body (and therefore out of debug dumps).
+    assert "xai-test-key" not in json.dumps(http["json"])
+    assert "xai-test-key" not in captured["ws_url"]
 
 
 # ── 16 MiB per-sentence stream cap ───────────────────────────────────────

@@ -152,7 +152,16 @@ class StreamingTTSConsumer:
                     await self._synthesise_and_write(item)
                 except Exception as exc:
                     logger.warning("streaming TTS clause failed: %s", exc)
-                    self._settle(failed=True)
+                    if self._handle and self._handle.audible:
+                        # Keep playing later sentences. Whole-file fallback
+                        # would replay from the start on top of audio already
+                        # heard.
+                        self._partial = True
+                        self._dropped = True
+                        self._suppress_whole_file = True
+                        continue
+                    self._suppress_whole_file = False
+                    self._completed = False
                     await self._safe_abort(str(exc))
                     return
             if not self._aborted and self._handle is not None:
