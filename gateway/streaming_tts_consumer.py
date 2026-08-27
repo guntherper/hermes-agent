@@ -66,12 +66,20 @@ class StreamingTTSConsumer:
             if log_errors:
                 logger.debug("streaming TTS on_delta error", exc_info=True)
 
-    def on_delta(self, text: str) -> None:
+    def on_delta(self, text: Optional[str]) -> None:
         """Receive a text delta from the agent. Non-blocking."""
         if self._aborted or not self.active or self._finished:
             return
-        self._enqueue_clauses(self._chunker.feed(text), "streaming TTS queue full, dropping clause",
-                              log_errors=True)
+        if not text:
+            return
+        try:
+            for clause in self._chunker.feed(text):
+                self._queue.put_nowait(clause)
+        except queue.Full:
+            self._dropped = True
+            logger.debug("streaming TTS queue full, dropping clause")
+        except Exception:
+            logger.debug("streaming TTS on_delta error", exc_info=True)
 
     def finish(self) -> None:
         """Signal end-of-text: flush the chunker tail, then enqueue ``_DONE`` after all flushed
@@ -151,7 +159,16 @@ class StreamingTTSConsumer:
                     await self._synthesise_and_write(item)
                 except Exception as exc:
                     logger.warning("streaming TTS clause failed: %s", exc)
-                    self._settle(failed=True)
+                    if self._handle and self._handle.audible:
+                        # Keep playing later sentences. Whole-file fallback
+                        # would replay from the start on top of audio already
+                        # heard.
+                        self._partial = True
+                        self._dropped = True
+                        self._suppress_whole_file = True
+                        continue
+                    self._suppress_whole_file = False
+                    self._completed = False
                     await self._safe_abort(str(exc))
                     return
             if not self._aborted and self._handle is not None:
