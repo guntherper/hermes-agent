@@ -397,16 +397,89 @@ class GeminiStreamer(StreamingTTSProvider):
         yield from _capped(_sse_chunks(), "Gemini streaming TTS")
 
 
+# Official WS language enum (docs.x.ai/tts-streaming.ws.json). HTTP TTS
+# accepts ``nl``; the WS handshake 400s on unknown language codes.
+_XAI_WS_LANGUAGES = {
+    "auto": "auto",
+    "en": "en",
+    "ar-eg": "ar-EG",
+    "ar-sa": "ar-SA",
+    "ar-ae": "ar-AE",
+    "bn": "bn",
+    "zh": "zh",
+    "fr": "fr",
+    "de": "de",
+    "hi": "hi",
+    "id": "id",
+    "it": "it",
+    "ja": "ja",
+    "ko": "ko",
+    "pt-br": "pt-BR",
+    "pt-pt": "pt-PT",
+    "ru": "ru",
+    "es-mx": "es-MX",
+    "es-es": "es-ES",
+    "tr": "tr",
+    "vi": "vi",
+}
+
+
+def _xai_ws_language(language: str) -> str:
+    key = (language or "").strip()
+    if not key:
+        return "en"
+    return _XAI_WS_LANGUAGES.get(key.lower(), "auto")
+
+
+def _is_xai_ws_http_reject(exc: BaseException) -> bool:
+    """True when the WS handshake was refused with HTTP 400."""
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None)
+    if status == 400:
+        return True
+    if exc.__class__.__name__ in ("InvalidStatus", "InvalidStatusCode"):
+        code = getattr(exc, "status_code", None)
+        if code == 400 or status == 400:
+            return True
+    msg = str(exc)
+    return "HTTP 400" in msg and "WebSocket" in msg
+
+
+def _scrub_xai_ws_reject(exc: BaseException) -> str:
+    """Log-safe handshake reject detail (no bearer/api key)."""
+    parts = [str(exc)]
+    response = getattr(exc, "response", None)
+    body = getattr(response, "body", None)
+    if body is None:
+        body = getattr(response, "text", None)
+    if isinstance(body, (bytes, bytearray)):
+        body = bytes(body).decode("utf-8", "replace")
+    if body:
+        parts.append(str(body)[:300])
+    detail = " ".join(parts)
+    detail = re.sub(r"(?i)(bearer\s+)\S+", r"\1[redacted]", detail)
+    detail = re.sub(
+        r"(?i)(api[_-]?key[\"']?\s*[:=]\s*[\"']?)[^\"'\s,]+",
+        r"\1[redacted]",
+        detail,
+    )
+    return detail
+
+
 @register("xai")
 class XAIStreamer(StreamingTTSProvider):
-    """xAI WebSocket TTS → binary PCM frames (24 kHz mono int16).
+    """xAI streaming TTS → int16 PCM frames (24 kHz mono).
 
-    Salvaged from PR #47588 (@Cdddo): xAI's chunked TTS API is
-    WebSocket-only (``wss://api.x.ai/v1/tts``). Credentials route through
-    ``resolve_xai_http_credentials`` (OAuth or XAI_API_KEY), same as the
-    sync ``_generate_xai_tts`` path. The async WS loop is bridged to the
-    sync iterator contract via ``_collect_async`` — the seam unit tests
-    monkeypatch.
+    Primary path: official WebSocket (``wss://api.x.ai/v1/tts``) with
+    query-param config (``language``, ``voice``, ``codec=pcm``) and
+    ``text.delta`` / ``text.done`` client messages. Credentials route
+    through ``resolve_xai_http_credentials(prefer_api_key=True)``, same
+    as sync ``_generate_xai_tts``.
+
+    Fallback: HTTP POST ``/v1/tts`` per sentence (the whole-file path
+    that already works) when the WS handshake is HTTP 400. That is still
+    sentence-by-sentence playback — clause 1 can play before clause 2
+    is synthesised.
     """
 
     sample_rate = 24000
@@ -416,13 +489,87 @@ class XAIStreamer(StreamingTTSProvider):
         try:
             from tools.xai_http import resolve_xai_http_credentials
 
-            creds = resolve_xai_http_credentials()
+            creds = resolve_xai_http_credentials(prefer_api_key=True)
             return bool(str(creds.get("api_key") or "").strip())
         except Exception:
             return False
 
     def stream(self, text: str) -> Iterator[bytes]:
-        yield from _capped(iter(self._collect_async(text)), "xAI streaming TTS")
+        try:
+            frames = self._collect_async(text)
+        except Exception as exc:
+            if not _is_xai_ws_http_reject(exc):
+                raise
+            logger.warning(
+                "xAI WS handshake rejected; falling back to HTTP TTS: %s",
+                _scrub_xai_ws_reject(exc),
+            )
+            frames = list(self._http_pcm_frames(text))
+        yield from _capped(iter(frames), "xAI streaming TTS")
+
+    def _http_pcm_frames(self, text: str) -> Iterator[bytes]:
+        """Whole-file HTTP TTS, but for one sentence, yielding PCM."""
+        import requests
+
+        from tools.tts_tool import (
+            DEFAULT_XAI_BASE_URL,
+            DEFAULT_XAI_LANGUAGE,
+            DEFAULT_XAI_SAMPLE_RATE,
+            DEFAULT_XAI_VOICE_ID,
+        )
+        from tools.xai_http import hermes_xai_user_agent, resolve_xai_http_credentials
+
+        creds = resolve_xai_http_credentials(prefer_api_key=True)
+        api_key = str(creds.get("api_key") or "").strip()
+        if not api_key:
+            raise RuntimeError("No xAI credentials for streaming TTS")
+        voice = (
+            str(self.section.get("voice_id", DEFAULT_XAI_VOICE_ID)).strip()
+            or DEFAULT_XAI_VOICE_ID
+        )
+        language = (
+            str(self.section.get("language", DEFAULT_XAI_LANGUAGE)).strip()
+            or DEFAULT_XAI_LANGUAGE
+        )
+        sample_rate = int(
+            self.section.get("sample_rate", DEFAULT_XAI_SAMPLE_RATE)
+            or DEFAULT_XAI_SAMPLE_RATE
+        )
+        if creds.get("provider") == "xai-oauth":
+            base_url = str(creds.get("base_url") or DEFAULT_XAI_BASE_URL).strip().rstrip("/")
+        else:
+            base_url = str(
+                self.section.get("base_url")
+                or creds.get("base_url")
+                or DEFAULT_XAI_BASE_URL
+            ).strip().rstrip("/")
+        payload = {
+            "text": text,
+            "voice_id": voice,
+            "language": language,
+            "output_format": {"codec": "pcm", "sample_rate": sample_rate},
+        }
+        response = requests.post(
+            f"{base_url}/tts",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                "User-Agent": hermes_xai_user_agent(),
+            },
+            json=payload,
+            timeout=60,
+            stream=True,
+        )
+        response.raise_for_status()
+        try:
+            for chunk in response.iter_content(chunk_size=4096):
+                if chunk:
+                    yield chunk
+        finally:
+            try:
+                response.close()
+            except Exception:
+                pass
 
     # -- async→sync bridge (test seam) ------------------------------------
 
@@ -437,22 +584,50 @@ class XAIStreamer(StreamingTTSProvider):
             frames.append(frame)
         return frames
 
+    def _ws_url(self, voice: str, language: str, sample_rate: int) -> str:
+        from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+        raw = str(self.section.get("streaming_url") or "wss://api.x.ai/v1/tts").strip()
+        parts = urlsplit(raw)
+        params = dict(parse_qsl(parts.query, keep_blank_values=True))
+        params.setdefault("language", _xai_ws_language(language))
+        params.setdefault("voice", voice)
+        params.setdefault("codec", "pcm")
+        params.setdefault("sample_rate", str(sample_rate))
+        return urlunsplit(
+            (parts.scheme, parts.netloc, parts.path, urlencode(params), parts.fragment)
+        )
+
     async def _async_frames(self, text: str):
+        import base64
         import json as _json
 
         import websockets
 
-        from tools.tts_tool import DEFAULT_XAI_VOICE_ID
+        from tools.tts_tool import (
+            DEFAULT_XAI_LANGUAGE,
+            DEFAULT_XAI_SAMPLE_RATE,
+            DEFAULT_XAI_VOICE_ID,
+        )
         from tools.xai_http import resolve_xai_http_credentials
 
-        creds = resolve_xai_http_credentials()
+        creds = resolve_xai_http_credentials(prefer_api_key=True)
         api_key = str(creds.get("api_key") or "").strip()
         if not api_key:
             raise RuntimeError("No xAI credentials for streaming TTS")
-        voice = str(self.section.get("voice_id", DEFAULT_XAI_VOICE_ID)).strip() or DEFAULT_XAI_VOICE_ID
-        ws_url = str(
-            self.section.get("streaming_url") or "wss://api.x.ai/v1/tts"
-        ).strip()
+        voice = (
+            str(self.section.get("voice_id", DEFAULT_XAI_VOICE_ID)).strip()
+            or DEFAULT_XAI_VOICE_ID
+        )
+        language = (
+            str(self.section.get("language", DEFAULT_XAI_LANGUAGE)).strip()
+            or DEFAULT_XAI_LANGUAGE
+        )
+        sample_rate = int(
+            self.section.get("sample_rate", DEFAULT_XAI_SAMPLE_RATE)
+            or DEFAULT_XAI_SAMPLE_RATE
+        )
+        ws_url = self._ws_url(voice, language, sample_rate)
 
         # websockets 15: additional_headers is the handshake kwarg.
         # extra_headers is forwarded to loop.create_connection and raises
@@ -461,11 +636,8 @@ class XAIStreamer(StreamingTTSProvider):
             ws_url,
             additional_headers={"Authorization": f"Bearer {api_key}"},
         ) as ws:
-            await ws.send(_json.dumps({
-                "text": text,
-                "voice_id": voice,
-                "response_format": "pcm",
-            }))
+            await ws.send(_json.dumps({"type": "text.delta", "delta": text}))
+            await ws.send(_json.dumps({"type": "text.done"}))
             try:
                 while True:
                     message = await ws.recv()
@@ -479,12 +651,22 @@ class XAIStreamer(StreamingTTSProvider):
                             return
                         continue
                     etype = envelope.get("type")
-                    if etype == "done":
+                    if etype in ("audio.done", "done"):
                         return
                     if etype == "error":
-                        logger.warning("xAI WS error envelope: %s",
-                                       envelope.get("error") or envelope.get("message") or envelope)
+                        logger.warning(
+                            "xAI WS error envelope: %s",
+                            envelope.get("error") or envelope.get("message") or envelope,
+                        )
                         return
+                    if etype == "audio.delta":
+                        b64 = envelope.get("delta") or ""
+                        if not b64:
+                            continue
+                        try:
+                            yield base64.b64decode(b64)
+                        except (ValueError, TypeError) as exc:
+                            logger.warning("xAI WS: bad base64 audio: %s", exc)
             except Exception as exc:
                 if exc.__class__.__name__ == "ConnectionClosed":
                     return

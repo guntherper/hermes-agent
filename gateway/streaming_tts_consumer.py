@@ -153,9 +153,11 @@ class StreamingTTSConsumer:
     # Sync callback (agent worker thread)
     # ------------------------------------------------------------------
 
-    def on_delta(self, text: str) -> None:
+    def on_delta(self, text: Optional[str]) -> None:
         """Receive a text delta from the agent. Non-blocking."""
         if self._aborted or not self.active or self._finished:
+            return
+        if not text:
             return
         try:
             for clause in self._chunker.feed(text):
@@ -264,10 +266,14 @@ class StreamingTTSConsumer:
                 except Exception as exc:
                     logger.warning("streaming TTS clause failed: %s", exc)
                     if self._handle and self._handle.audible:
+                        # Keep playing later sentences. Whole-file fallback
+                        # would replay from the start on top of audio already
+                        # heard.
                         self._partial = True
+                        self._dropped = True
                         self._suppress_whole_file = True
-                    else:
-                        self._suppress_whole_file = False
+                        continue
+                    self._suppress_whole_file = False
                     self._completed = False
                     await self._safe_abort(str(exc))
                     return

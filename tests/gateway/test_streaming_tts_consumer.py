@@ -333,6 +333,31 @@ class TestConsumerLifecycle:
         _run_test(run)
 
 
+class TestOnDeltaNone:
+    """None-deltas (tool boundaries) must not reach the chunker."""
+
+    def test_on_delta_none_is_ignored_without_feeding_chunker(self):
+        loop = asyncio.new_event_loop()
+        try:
+            consumer = _make_consumer(FakeVoiceAdapter(), "chat1", loop, FakeStreamer())
+            fed = []
+
+            class _Probe:
+                def feed(self, delta):
+                    fed.append(delta)
+                    return []
+
+                def flush(self):
+                    return []
+
+            consumer._chunker = _Probe()
+            consumer.on_delta(None)
+            consumer.on_delta("This is a complete spoken sentence. ")
+            assert fed == ["This is a complete spoken sentence. "]
+        finally:
+            loop.close()
+
+
 class TestStreamerFormatAndLooping:
     """Constructor wiring should derive format and keep provider I/O off-loop."""
 
@@ -420,6 +445,39 @@ class TestFallbackSafety:
             # Pre-audio failure: should NOT report completed (fall back)
             assert completed is False
             assert adapter.abort_count >= 1
+
+        _run_test(run)
+
+    def test_post_audio_clause_failure_continues_remaining_without_whole_file(self):
+        """After audible audio, a later clause failure must not dump whole-file
+        TTS and must not drop the remaining queued sentences.
+        """
+
+        class _FailOnlySecond(FakeStreamer):
+            def stream(self, text: str):
+                self._clause_count += 1
+                if self._clause_count == 2:
+                    raise RuntimeError("fake streamer failure on clause 2")
+                yield f"chunk-{self._clause_count}-0".encode()
+
+        async def run(loop):
+            adapter = FakeVoiceAdapter()
+            streamer = _FailOnlySecond(chunks_per_clause=1)
+            consumer = _make_consumer(adapter, "chat1", loop, streamer)
+
+            consumer.start()
+            consumer.on_delta("This is the first spoken sentence. ")
+            consumer.on_delta("This second sentence will fail hard. ")
+            consumer.on_delta("This third sentence must still play. ")
+            consumer.finish()
+
+            completed = await consumer.wait_complete(timeout=5.0)
+            assert completed is False
+            assert consumer.partial is True
+            assert consumer.suppress_whole_file is True
+            assert adapter.written_chunks == [b"chunk-1-0", b"chunk-3-0"]
+            assert adapter.abort_count == 0
+            assert adapter.finish_count == 1
 
         _run_test(run)
 
