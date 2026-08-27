@@ -1411,6 +1411,10 @@ class DiscordAdapter(BasePlatformAdapter):
                 await adapter_self._on_platform_thread_update(before, after)
 
             @self._client.event
+            async def on_raw_reaction_add(payload):
+                await adapter_self._on_platform_reaction_add(payload)
+
+            @self._client.event
             async def on_voice_state_update(member, before, after):
                 """Track voice channel join/leave events."""
                 # Only track channels where the bot is connected
@@ -1798,6 +1802,117 @@ class DiscordAdapter(BasePlatformAdapter):
             )
             return
         await self._fire_platform_event(event, source)
+
+    _REACTION_EMOJI_TEXT = {
+        "thumbsup": "👍", "+1": "👍",
+        "thumbsdown": "👎", "-1": "👎",
+    }
+
+    async def _on_platform_reaction_add(self, payload) -> None:
+        """Normalize ``on_raw_reaction_add`` into a synthetic agent turn.
+
+        👍/👎 reactions on the bot's own messages are routed as a plain
+        text message (``reaction:added:<emoji>``) so the agent can treat
+        them as lightweight feedback ("meer/minder van dit"). Other emoji
+        fire only the observer hook. Mirrors the Slack adapter's
+        reaction-trigger flow (#45265).
+        """
+        try:
+            if self._client is None or self._client.user is None:
+                return
+            user_id = str(getattr(payload, "user_id", "") or "")
+            if not user_id or user_id == str(self._client.user.id):
+                return  # drop the bot's own lifecycle reactions
+
+            # Resolve emoji name (works for both unicode and custom emoji).
+            emoji = getattr(payload, "emoji", None)
+            name = str(getattr(emoji, "name", "") or "")
+            reaction_text = self._REACTION_EMOJI_TEXT.get(name)
+            if reaction_text is None and hasattr(emoji, "resolve_animated"):
+                # discord.PartialEmoji: str() gives :name: for customs.
+                reaction_text = self._REACTION_EMOJI_TEXT.get(str(emoji))
+            if reaction_text is None:
+                return  # not a feedback emoji — ignore entirely
+            action = "added"
+
+            channel_id = str(getattr(payload, "channel_id", "") or "")
+            message_id = str(getattr(payload, "message_id", "") or "")
+            guild_id = str(getattr(payload, "guild_id", "") or "") or None
+            if not channel_id or not message_id:
+                return
+
+            # Fire the gateway hook surface first (observer), like Slack does.
+            reaction_handler = getattr(self, "_reaction_handler", None)
+            if reaction_handler is not None:
+                try:
+                    await reaction_handler({
+                        "platform": "discord",
+                        "event_name": f"reaction:{action}",
+                        "reaction": name,
+                        "user_id": user_id,
+                        "channel_id": channel_id,
+                        "message_ts": message_id,
+                        "raw_event": payload,
+                    })
+                except Exception:
+                    logger.debug(
+                        "[%s] reaction hook forwarding failed", self.name,
+                        exc_info=True,
+                    )
+
+            # Verify the reacted-to message was sent by this bot so random
+            # 👍/👎 on other people's messages don't trigger turns.
+            target_author_ok = False
+            reacted_message = None
+            channel = self._client.get_channel(int(channel_id)) if channel_id.isdigit() else None
+            if channel is not None:
+                try:
+                    reacted_message = await channel.fetch_message(int(message_id))
+                    target_author_ok = (
+                        getattr(reacted_message, "author", None) == self._client.user
+                    )
+                except Exception as e:
+                    logger.debug(
+                        "[%s] reaction target lookup failed for %s: %s",
+                        self.name, message_id, e,
+                    )
+            if not target_author_ok:
+                return
+
+            thread_id, chat_for_source = None, channel_id
+            chan_obj = getattr(reacted_message, "channel", None) or channel
+            is_thread_chan = isinstance(chan_obj, getattr(discord, "Thread", ()))
+            if is_thread_chan:
+                thread_id = str(getattr(chan_obj, "id", "") or "")
+
+            # Authorization: reuse the allowed-user check with the reacting
+            # user's identity (fail closed).
+            member = getattr(payload, "member", None)
+            user_repr = member if member is not None else None
+            if not self._is_allowed_user(user_id, user_repr, guild=None, is_dm=False,
+                                         channel_ids={chat_for_source}):
+                return
+
+            source = self.build_source(
+                chat_id=chat_for_source,
+                chat_type="thread" if thread_id else "group",
+                user_id=user_id,
+                user_name=getattr(user_repr, "display_name", None),
+                thread_id=thread_id,
+                guild_id=guild_id,
+                message_id=message_id,
+            )
+            event = MessageEvent(
+                text=f"reaction:{action}:{reaction_text}",
+                message_type=MessageType.TEXT,
+                source=source,
+                raw_message=reacted_message,
+                message_id=f"reaction-{message_id}-{name}-{user_id}",
+                timestamp=getattr(reacted_message, "created_at", None),
+            )
+            await self.handle_message(event)
+        except Exception:
+            logger.debug("[%s] reaction normalize error", self.name, exc_info=True)
 
     async def _on_platform_thread_create(self, thread) -> None:
         """Normalize ``on_thread_create`` into event_type ``thread_created``."""
@@ -8124,7 +8239,11 @@ class DiscordAdapter(BasePlatformAdapter):
         auto_threaded_channel = None
         if not is_thread and not isinstance(message.channel, discord.DMChannel):
             no_thread_channels = self._get_no_thread_channels()
-            skip_thread = bool(channel_keys & no_thread_channels) or is_free_channel
+            # Free-response channels normally reply inline (no thread) so they
+            # stay lightweight. But an explicit @mention in a free-response
+            # channel should still spawn a thread — the user is deliberately
+            # starting a focused conversation. no_thread_channels always wins.
+            skip_thread = bool(channel_keys & no_thread_channels) or (is_free_channel and not mention_prefix)
             auto_thread = os.getenv("DISCORD_AUTO_THREAD", "true").lower() in {"true", "1", "yes"}
             is_reply_message = getattr(message, "type", None) == discord.MessageType.reply
             if auto_thread and not skip_thread and not is_voice_linked_channel and not is_reply_message:

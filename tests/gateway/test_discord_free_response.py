@@ -308,6 +308,35 @@ async def test_discord_free_response_channel_skips_auto_thread(adapter, monkeypa
 
 
 @pytest.mark.asyncio
+async def test_discord_free_response_channel_mention_spawns_thread(adapter, monkeypatch):
+    """An explicit @mention in a free-response channel should still spawn a thread.
+
+    Free-response channels reply inline for casual chat, but a deliberate
+    @mention is the user starting a focused conversation — so it should
+    auto-create a thread just like a mention in a normal channel.
+    """
+    monkeypatch.setenv("DISCORD_REQUIRE_MENTION", "true")
+    monkeypatch.setenv("DISCORD_FREE_RESPONSE_CHANNELS", "789")
+    monkeypatch.delenv("DISCORD_AUTO_THREAD", raising=False)  # default true
+
+    adapter._auto_create_thread = AsyncMock(return_value=FakeThread(channel_id=999, parent=FakeTextChannel(channel_id=789)))
+
+    message = make_message(
+        channel=FakeTextChannel(channel_id=789),
+        content="<@999> start a thread on this",
+        mentions=[SimpleNamespace(id=999)],
+    )
+
+    await adapter._handle_message(message)
+
+    adapter._auto_create_thread.assert_awaited_once()
+    adapter.handle_message.assert_awaited_once()
+    event = adapter.handle_message.await_args.args[0]
+    assert event.text == "start a thread on this"  # mention stripped
+    assert event.source.chat_type == "thread"  # auto-thread created
+
+
+@pytest.mark.asyncio
 async def test_fetch_channel_context_stops_at_self_message_and_reverses_to_chronological_order(adapter, monkeypatch):
     monkeypatch.setenv("DISCORD_ALLOW_BOTS", "all")
     adapter.config.extra["history_backfill_limit"] = 10
