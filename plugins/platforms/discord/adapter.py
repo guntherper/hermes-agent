@@ -7723,6 +7723,40 @@ class DiscordAdapter(BasePlatformAdapter):
             thread_name = thread_name[:77] + "..."
         return thread_name
 
+    async def _invite_thread_author(self, thread: Any, message: 'DiscordMessage') -> None:
+        """Add the message author as a thread member (best effort).
+
+        Threads created via the API (by the bot) do not surface in the
+        author's sidebar until they join. Adding them right after creation
+        makes the auto-thread visible in their channel list from day one.
+        Never raises — a failure here must not fail thread creation.
+        """
+        try:
+            author = getattr(message, "author", None)
+            author_id = getattr(author, "id", None)
+            if not author_id:
+                return
+            # The bot's own client user doesn't need an invite (it created
+            # the thread and is always a member).
+            if self._client and getattr(self._client.user, "id", None) == author_id:
+                return
+            add_user = getattr(thread, "add_user", None)
+            if add_user is None:
+                return
+            await add_user(author)
+            logger.info(
+                "[%s] Auto-thread %s: added author %s as member",
+                self.name,
+                getattr(thread, "id", "?"),
+                author_id,
+            )
+        except Exception as exc:
+            logger.debug(
+                "[%s] Could not add author as thread member (non-fatal): %s",
+                self.name,
+                exc,
+            )
+
     async def _auto_create_thread(self, message: 'DiscordMessage') -> Optional[Any]:
         """Create a thread from a user message for auto-threading.
 
@@ -7741,7 +7775,10 @@ class DiscordAdapter(BasePlatformAdapter):
 
         for attempt in range(2):
             try:
-                thread = await message.create_thread(name=thread_name, auto_archive_duration=1440)
+                thread = await message.create_thread(
+                    name=thread_name, auto_archive_duration=10080
+                )
+                await self._invite_thread_author(thread, message)
                 try:
                     setattr(thread, "_hermes_auto_thread_initial_name", thread_name)
                 except Exception:
@@ -7755,9 +7792,10 @@ class DiscordAdapter(BasePlatformAdapter):
                     )
                     thread = await seed_msg.create_thread(
                         name=thread_name,
-                        auto_archive_duration=1440,
+                        auto_archive_duration=10080,
                         reason=reason,
                     )
+                    await self._invite_thread_author(thread, message)
                     try:
                         setattr(thread, "_hermes_auto_thread_initial_name", thread_name)
                     except Exception:

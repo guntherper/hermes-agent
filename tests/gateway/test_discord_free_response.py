@@ -334,6 +334,56 @@ async def test_discord_free_response_channel_mention_spawns_thread(adapter, monk
 
 
 @pytest.mark.asyncio
+async def test_auto_create_thread_invites_author_and_sets_weekly_archive(adapter):
+    """Auto-threads archive after 7 days and the author is added as a member,
+    so the thread shows up in their sidebar immediately."""
+    thread = FakeThread(channel_id=999, parent=FakeTextChannel(channel_id=1))
+    thread.add_user = AsyncMock()
+
+    message = make_message(channel=FakeTextChannel(channel_id=1), content="hello thread")
+    message.create_thread = AsyncMock(return_value=thread)
+
+    result = await adapter._auto_create_thread(message)
+
+    assert result is thread
+    message.create_thread.assert_awaited_once()
+    assert message.create_thread.await_args.kwargs["auto_archive_duration"] == 10080
+    thread.add_user.assert_awaited_once()
+    assert thread.add_user.await_args.args[0].id == 42
+
+
+@pytest.mark.asyncio
+async def test_auto_create_thread_skips_invite_for_bot_author(adapter):
+    """When the bot itself authored the message, no member invite is needed."""
+    thread = FakeThread(channel_id=999, parent=FakeTextChannel(channel_id=1))
+    thread.add_user = AsyncMock()
+
+    message = make_message(channel=FakeTextChannel(channel_id=1), content="hello")
+    message.author = adapter._client.user  # the bot's own user
+    message.create_thread = AsyncMock(return_value=thread)
+
+    result = await adapter._auto_create_thread(message)
+
+    assert result is thread
+    thread.add_user.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_auto_create_thread_invite_failure_is_nonfatal(adapter):
+    """A failing add_user must not break thread creation."""
+    thread = FakeThread(channel_id=999, parent=FakeTextChannel(channel_id=1))
+    thread.add_user = AsyncMock(side_effect=RuntimeError("boom"))
+
+    message = make_message(channel=FakeTextChannel(channel_id=1), content="hello")
+    message.create_thread = AsyncMock(return_value=thread)
+
+    result = await adapter._auto_create_thread(message)
+
+    assert result is thread
+    thread.add_user.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_fetch_channel_context_stops_at_self_message_and_reverses_to_chronological_order(adapter, monkeypatch):
     monkeypatch.setenv("DISCORD_ALLOW_BOTS", "all")
     adapter.config.extra["history_backfill_limit"] = 10
