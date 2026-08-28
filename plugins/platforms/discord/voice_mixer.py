@@ -82,6 +82,36 @@ BYTES_PER_MS = SAMPLE_RATE * CHANNELS * SAMPLE_WIDTH // 1000  # 192
 SILENCE_FRAME = b"\x00" * FRAME_SIZE
 
 
+class _LivePcmSpeechChild:
+    """Mixer child that pulls Discord-native frames from a streaming source."""
+
+    name = "streaming-tts"
+    is_speech = True
+    loop = False
+
+    def __init__(self, source, *, gain: float = 1.0):
+        self._source = source
+        self.gain = float(gain)
+        self._finished = False
+
+    @property
+    def finished(self) -> bool:
+        return self._finished
+
+    def read_frame(self):
+        if self._finished:
+            return None
+        raw = self._source.read()
+        if not raw:
+            self._finished = True
+            return None
+        np = _require_numpy()
+        samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32)
+        if self.gain != 1.0:
+            samples = samples * self.gain
+        return samples
+
+
 class MixerChild:
     """A single audio stream feeding into :class:`VoiceMixer`.
 
@@ -240,6 +270,23 @@ class VoiceMixer(discord.AudioSource):
         with self._lock:
             self._speech.clear()
             self._begin_duck_release_locked()
+
+    def play_speech_source(self, source, *, gain: Optional[float] = None) -> None:
+        """Layer a live PCM source (``read()`` → 20 ms Discord frames) as speech.
+
+        Used by streaming TTS so sentence chunks append to one child instead of
+        overlapping via repeated ``play_speech`` calls.
+        """
+        child = _LivePcmSpeechChild(
+            source,
+            gain=self._speech_gain if gain is None else float(gain),
+        )
+        with self._lock:
+            self._speech.append(child)
+            self._speech_active = True
+            self._duck_release_left = 0
+            if self._ambient is not None:
+                self._ambient.gain = self._duck_gain
 
     def _begin_duck_release_locked(self) -> None:
         self._speech_active = False

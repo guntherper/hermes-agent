@@ -291,15 +291,14 @@ class TestConsumerLifecycle:
         _run_test(run)
 
 
-    def test_post_audio_timeout_keeps_suppression_then_aborts(self):
-        """After audible audio, a finalisation timeout aborts the consumer.
+    def test_post_audio_timeout_keeps_suppression_then_drains(self, caplog):
+        """After audible audio, a finalisation timeout drains — it does not abort.
 
-        The outer gateway loop calls abort() on timeout so no unowned
-        consumer task lingers.  Suppression is preserved so the gateway
-        does not replay from the beginning.  Updated for #60671
-        hardening: the outer loop now aborts instead of leaving the
-        consumer to complete later in the background.
+        stop_speech / source.abort would cut the paragraph mid-sentence.
+        Suppression stays on so the gateway does not replay from the start.
         """
+        import logging
+
         async def run(loop):
             adapter = FakeVoiceAdapter()
             streamer = BlockingSecondChunkStreamer()
@@ -320,15 +319,18 @@ class TestConsumerLifecycle:
             assert consumer.suppress_whole_file is True
             assert adapter.written_chunks == [b"chunk-1-0"]
 
-            # The outer loop now aborts on timeout after audible audio
-            # instead of leaving the consumer running in the background.
-            consumer.abort("streaming TTS finalisation timeout")
-            await consumer.wait_complete(timeout=2.0)
+            with caplog.at_level(logging.WARNING, logger="gateway.streaming_tts_consumer"):
+                await consumer.on_finalisation_timeout()
 
-            # The consumer is aborted, not completed.
             assert consumer.completed is False
-            assert consumer._aborted is True
+            assert consumer._aborted is False
+            assert adapter.abort_count == 0
+            assert adapter.finish_count >= 1
             assert consumer.suppress_whole_file is True
+            messages = [rec.getMessage() for rec in caplog.records]
+            assert any("drain" in msg.lower() for msg in messages)
+
+            streamer.allow_remaining_chunks.set()
 
         _run_test(run)
 
@@ -660,14 +662,28 @@ class TestAdapterFinishFailure:
 
 
 # ---------------------------------------------------------------------------
-# Post-audio timeout: clean abort, no later background completion (#60671)
+# Post-audio timeout: drain, do not abort audible playback
 # ---------------------------------------------------------------------------
 
 
-class TestPostAudioTimeoutAbort:
-    """On finalisation timeout after audible audio, abort the consumer."""
+class SlowFinishAdapter(FakeVoiceAdapter):
+    """finish_streaming_tts blocks longer than the old 10s-style cap."""
 
-    def test_timeout_after_audible_aborts_and_preserves_suppression(self):
+    def __init__(self, *args, delay_s=0.2, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.delay_s = delay_s
+
+    async def finish_streaming_tts(self, handle, *, interrupted=False):
+        await asyncio.sleep(self.delay_s)
+        await super().finish_streaming_tts(handle, interrupted=interrupted)
+
+
+class TestPostAudioTimeoutDrain:
+    """On finalisation timeout after audible audio, drain — do not abort."""
+
+    def test_timeout_after_audible_drains_and_preserves_suppression(self, caplog):
+        import logging
+
         async def run(loop):
             adapter = FakeVoiceAdapter()
             streamer = BlockingSecondChunkStreamer()
@@ -684,18 +700,274 @@ class TestPostAudioTimeoutAbort:
             assert consumer.audible is True
             assert consumer.suppress_whole_file is True
 
-            # Timeout: the consumer should be aborted, not left running.
             completed = await consumer.wait_complete(timeout=0.01)
             assert completed is False
             assert consumer.suppress_whole_file is True
 
-            # Simulate the outer loop's abort-on-timeout behaviour.
-            consumer.abort("streaming TTS finalisation timeout")
-            await asyncio.sleep(0.05)
+            with caplog.at_level(logging.WARNING, logger="gateway.streaming_tts_consumer"):
+                await consumer.on_finalisation_timeout()
 
-            # The consumer must not complete later in the background.
             assert consumer.completed is False
+            assert consumer._aborted is False
+            assert adapter.abort_count == 0
+            assert adapter.finish_count >= 1
+            messages = [rec.getMessage() for rec in caplog.records]
+            assert any("drain" in msg.lower() for msg in messages)
+
+            streamer.allow_remaining_chunks.set()
+
+        _run_test(run)
+
+    def test_audio_longer_than_old_ten_second_cap_plays_out(self):
+        """A finish/drain longer than the old 10s cap must complete without abort."""
+
+        async def run(loop):
+            adapter = SlowFinishAdapter(delay_s=0.2)
+            streamer = FakeStreamer(chunks_per_clause=1)
+            consumer = _make_consumer(adapter, "chat1", loop, streamer)
+
+            consumer.start()
+            consumer.on_delta("This is a complete spoken sentence. ")
+            await consumer.finalize(timeout=1.0)
+
+            assert consumer.completed is True
+            assert consumer._aborted is False
+            assert adapter.abort_count == 0
+            assert adapter.finish_count == 1
+            assert consumer.suppress_whole_file is True
+
+        _run_test(run)
+
+    def test_real_cancel_still_aborts(self):
+        """/stop and exception-finally still hard-abort, even after audible audio."""
+
+        async def run(loop):
+            adapter = FakeVoiceAdapter()
+            streamer = BlockingSecondChunkStreamer()
+            consumer = _make_consumer(adapter, "chat1", loop, streamer)
+
+            consumer.start()
+            consumer.on_delta("This is a sentence with a delayed tail. ")
+
+            await asyncio.wait_for(
+                asyncio.to_thread(streamer.first_chunk_written.wait, 2.0),
+                timeout=2.0,
+            )
+            assert consumer.audible is True
+
+            await consumer.cleanup(force_abort=True)
+            streamer.allow_remaining_chunks.set()
+            await consumer.wait_complete(timeout=2.0)
+
             assert consumer._aborted is True
+            assert adapter.abort_count >= 1
+
+        _run_test(run)
+
+    def test_cleanup_does_not_cut_happy_path_drain(self):
+        """finally must not abort after finish() while audio is still playing."""
+
+        async def run(loop):
+            adapter = FakeVoiceAdapter()
+            streamer = BlockingSecondChunkStreamer()
+            consumer = _make_consumer(adapter, "chat1", loop, streamer)
+
+            consumer.start()
+            consumer.on_delta("This is a sentence with a delayed tail. ")
+            consumer.finish()
+
+            await asyncio.wait_for(
+                asyncio.to_thread(streamer.first_chunk_written.wait, 2.0),
+                timeout=2.0,
+            )
+            assert consumer.audible is True
+            assert consumer.finished is True
+
+            await consumer.cleanup(force_abort=False)
+            assert consumer._aborted is False
+            assert adapter.abort_count == 0
+            assert consumer.suppress_whole_file is True
+
+            streamer.allow_remaining_chunks.set()
+
+        _run_test(run)
+
+    def test_cleanup_aborts_when_never_finished(self):
+        """finally still aborts when finish() never ran (exception before finalise)."""
+
+        async def run(loop):
+            adapter = FakeVoiceAdapter()
+            streamer = BlockingSecondChunkStreamer()
+            consumer = _make_consumer(adapter, "chat1", loop, streamer)
+
+            consumer.start()
+            consumer.on_delta("This is a sentence with a delayed tail. ")
+
+            await asyncio.wait_for(
+                asyncio.to_thread(streamer.first_chunk_written.wait, 2.0),
+                timeout=2.0,
+            )
+            assert consumer.finished is False
+
+            await consumer.cleanup(force_abort=False)
+            streamer.allow_remaining_chunks.set()
+            await consumer.wait_complete(timeout=2.0)
+
+            assert consumer._aborted is True
+            assert adapter.abort_count >= 1
+
+        _run_test(run)
+
+    def test_idle_timeout_still_aborts(self):
+        """Timeout with nothing audible still hard-aborts (whole-file fallback ok)."""
+
+        async def run(loop):
+            adapter = FakeVoiceAdapter()
+            streamer = SlowFirstChunkStreamer()
+            consumer = _make_consumer(adapter, "chat1", loop, streamer)
+
+            consumer.start()
+            consumer.on_delta("This is a sentence that has not started yet. ")
+            consumer.finish()
+
+            await asyncio.wait_for(
+                asyncio.to_thread(streamer.started.wait, 2.0),
+                timeout=2.0,
+            )
+            assert consumer.audible is False
+
+            completed = await consumer.wait_complete(timeout=0.01)
+            assert completed is False
+            await consumer.on_finalisation_timeout()
+            streamer.allow_first_chunk.set()
+            await consumer.wait_complete(timeout=2.0)
+
+            assert consumer._aborted is True
+            assert adapter.abort_count >= 1
+            assert consumer.suppress_whole_file is False
+
+        _run_test(run)
+
+
+class TestStopInterruptAbortsStreamingTts:
+    """/stop must abort playing streaming TTS via the real interrupt helper.
+
+    ``test_real_cancel_still_aborts`` calls ``cleanup(force_abort=True)``
+    directly and does not cover the /stop thread:
+    ``_busy_stop_command`` → ``_interrupt_and_clear_session`` → abort,
+    after which happy-path ``finalize()`` must not drain.
+    """
+
+    def test_interrupt_and_clear_session_aborts_playing_tts_without_drain(self):
+        """/stop helper aborts the consumer; later finalize() must not drain."""
+
+        async def run(loop):
+            from gateway.config import Platform
+            from gateway.run import GatewayRunner, _INTERRUPT_REASON_STOP
+            from gateway.session import SessionSource
+
+            adapter = FakeVoiceAdapter()
+            streamer = BlockingSecondChunkStreamer()
+            consumer = _make_consumer(adapter, "chat1", loop, streamer)
+
+            consumer.start()
+            consumer.on_delta("This is a sentence with a delayed tail. ")
+            await asyncio.wait_for(
+                asyncio.to_thread(streamer.first_chunk_written.wait, 2.0),
+                timeout=2.0,
+            )
+            assert consumer.audible is True
+            assert consumer._aborted is False
+            assert adapter.abort_count == 0
+
+            class _Agent:
+                def interrupt(self, reason=None):
+                    pass
+
+            session_key = "agent:main:discord:guild:1"
+            source = SessionSource(
+                platform=Platform.DISCORD, chat_id="1", chat_type="guild"
+            )
+            runner = object.__new__(GatewayRunner)
+            runner._running_agents = {session_key: _Agent()}
+            runner._agent_cache = {}
+            runner._agent_cache_lock = threading.Lock()
+            runner.adapters = {}
+            runner._pending_messages = {}
+            runner._invalidate_session_run_generation = lambda *a, **k: 1
+            runner._release_running_agent_state = lambda *a, **k: True
+            runner._evict_cached_agent = lambda *a, **k: None
+            runner._adapter_for_source = lambda source: None
+            runner._session_state(session_key).turn.streaming_tts_consumer = consumer
+
+            await runner._interrupt_and_clear_session(
+                session_key,
+                source,
+                interrupt_reason=_INTERRUPT_REASON_STOP,
+                invalidation_reason="stop_command",
+            )
+            assert consumer._aborted is True
+            # abort() schedules adapter.abort_streaming_tts on the loop.
+            deadline = loop.time() + 1.0
+            while adapter.abort_count < 1 and loop.time() < deadline:
+                await asyncio.sleep(0.01)
+            assert adapter.abort_count >= 1
+
+            finish_before = adapter.finish_count
+            await consumer.finalize(adapter, timeout=0.5)
+            streamer.allow_remaining_chunks.set()
+            await consumer.wait_complete(timeout=2.0)
+
+            assert consumer._aborted is True
+            assert adapter.abort_count >= 1
+            assert adapter.finish_count == finish_before
+
+        _run_test(run)
+
+
+class TestDrainTimeoutHelper:
+    """Playback drain timeout is the adapter cap, not a hard 10s."""
+
+    def test_drain_timeout_uses_adapter_playback_cap_not_ten_seconds(self):
+        from gateway.streaming_tts_consumer import streaming_tts_drain_timeout
+
+        class _Long:
+            def _playback_timeout_limit(self):
+                return 120
+
+        class _Short:
+            def _playback_timeout_limit(self):
+                return 30
+
+        assert streaming_tts_drain_timeout(_Long()) == 60.0
+        assert streaming_tts_drain_timeout(_Short()) == 30.0
+        assert streaming_tts_drain_timeout(None) == 60.0
+        assert streaming_tts_drain_timeout(_Long()) != 10.0
+
+
+# ---------------------------------------------------------------------------
+# Streaming refused must be visible (INFO + reason)
+# ---------------------------------------------------------------------------
+
+
+class TestStreamingRefusedLogsInfo:
+    """When the adapter declines streaming TTS, log INFO with a reason."""
+
+    def test_unsupported_adapter_logs_info_reason(self, caplog):
+        import logging
+
+        async def run(loop):
+            adapter = UnsupportedAdapter()
+            adapter.name = "discord"  # type: ignore[attr-defined]
+            consumer = _make_consumer(adapter, "1542049677556584539", loop, FakeStreamer())
+            with caplog.at_level(logging.INFO, logger="gateway.streaming_tts_consumer"):
+                consumer.start()
+                consumer.on_delta("Eerste zin. ")
+                consumer.finish()
+                await consumer.wait_complete(timeout=2.0)
+            assert consumer.started is False
+            messages = [rec.getMessage() for rec in caplog.records]
+            assert any("streaming TTS" in msg and "refused" in msg.lower() for msg in messages)
 
         _run_test(run)
 

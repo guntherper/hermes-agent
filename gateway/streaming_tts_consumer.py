@@ -10,10 +10,10 @@ Lifecycle::
     agent.stream_delta_callback = consumer.on_delta   # sync, non-blocking
     ... agent runs in executor ...
     consumer.finish()            # signal end-of-text
-    success = await consumer.wait_complete(timeout=10)
+    success = await consumer.finalize(adapter)  # drain-friendly wait, no 10s abort
     if consumer.suppress_whole_file:
         # suppress whole-file auto-TTS for this turn
-    consumer.abort("cancelled")  # idempotent cancellation
+    consumer.abort("cancelled")  # idempotent cancellation (/stop)
 
 Design:
 - ``on_delta`` is synchronous and never blocks the agent thread. It feeds
@@ -50,6 +50,22 @@ logger = logging.getLogger("gateway.streaming_tts_consumer")
 
 _ABORT = object()
 _DONE = object()
+
+# Match Discord adapter drain: min(playback_timeout, 60s). Never a hard 10s.
+_DRAIN_TIMEOUT_CAP_S = 60.0
+
+
+def streaming_tts_drain_timeout(adapter: Any, default: float = _DRAIN_TIMEOUT_CAP_S) -> float:
+    """Playback wait after finish(): min(adapter playback limit, 60s)."""
+    timeout = default
+    getter = getattr(adapter, "_playback_timeout_limit", None) if adapter is not None else None
+    if callable(getter):
+        try:
+            raw = getter()
+            timeout = min(float(raw or default), _DRAIN_TIMEOUT_CAP_S)
+        except Exception:
+            timeout = default
+    return max(1.0, timeout)
 
 
 class StreamingTTSConsumer:
@@ -149,6 +165,11 @@ class StreamingTTSConsumer:
         """True once the async drain task has terminated."""
         return self._task is not None and self._task.done()
 
+    @property
+    def finished(self) -> bool:
+        """True after finish() has been called (happy-path text complete)."""
+        return self._finished
+
     # ------------------------------------------------------------------
     # Sync callback (agent worker thread)
     # ------------------------------------------------------------------
@@ -223,7 +244,12 @@ class StreamingTTSConsumer:
             return
 
         if not self._adapter.supports_streaming_tts(self._chat_id, self._audio_format):
-            logger.debug("adapter %s does not support streaming TTS", getattr(self._adapter, "name", "?"))
+            logger.info(
+                "streaming TTS refused: adapter %s does not support streaming TTS "
+                "for chat_id=%s (no linked guild voice client)",
+                getattr(self._adapter, "name", type(self._adapter).__name__),
+                self._chat_id,
+            )
             return
 
         try:
@@ -233,11 +259,15 @@ class StreamingTTSConsumer:
                 metadata=self._metadata,
             )
         except Exception as exc:
-            logger.debug("begin_streaming_tts failed: %s", exc)
+            logger.info("streaming TTS refused: begin_streaming_tts failed: %s", exc)
             self._handle = None
             return
 
         if self._handle is None:
+            logger.info(
+                "streaming TTS refused: begin_streaming_tts returned none for chat_id=%s",
+                self._chat_id,
+            )
             return
 
         self._started = True
@@ -416,7 +446,7 @@ class StreamingTTSConsumer:
             except Exception:
                 pass
 
-    async def wait_complete(self, timeout: float = 10.0) -> bool:
+    async def wait_complete(self, timeout: float = _DRAIN_TIMEOUT_CAP_S) -> bool:
         """Wait for the drain task to finish. Returns True only on full success."""
         if self._task is None:
             return self._completed
@@ -427,3 +457,72 @@ class StreamingTTSConsumer:
         except Exception:
             pass
         return self._completed
+
+    async def on_finalisation_timeout(
+        self, reason: str = "streaming TTS finalisation timeout",
+    ) -> None:
+        """After wait_complete timed out: drain if audio is playing, else abort."""
+        if self.done:
+            return
+        if self.audible and not self._aborted:
+            logger.warning(
+                "streaming TTS timed out while audio still playing (%s); "
+                "draining instead of abort",
+                reason,
+            )
+            handle = self._handle
+            if handle is not None:
+                try:
+                    await self._adapter.finish_streaming_tts(
+                        handle, interrupted=False,
+                    )
+                except Exception as exc:
+                    logger.debug("streaming TTS drain finish error: %s", exc)
+            return
+        self.abort(reason)
+        try:
+            await self.wait_complete(timeout=2.0)
+        except Exception:
+            pass
+
+    async def finalize(
+        self,
+        adapter: Any = None,
+        *,
+        timeout: Optional[float] = None,
+    ) -> bool:
+        """Happy-path: finish text, wait drain-friendly, drain-on-timeout."""
+        if self._aborted:
+            # /stop or barge-in already cut playback — do not drain.
+            try:
+                await self.wait_complete(timeout=2.0 if timeout is None else min(float(timeout), 2.0))
+            except Exception as exc:
+                logger.debug("streaming TTS wait_complete error: %s", exc)
+            return self._completed
+        self.finish()
+        if timeout is None:
+            timeout = streaming_tts_drain_timeout(
+                adapter if adapter is not None else self._adapter
+            )
+        try:
+            await self.wait_complete(timeout=timeout)
+        except Exception as exc:
+            logger.debug("streaming TTS wait_complete error: %s", exc)
+        if not self.done:
+            await self.on_finalisation_timeout()
+        return self._completed
+
+    async def cleanup(self, *, force_abort: bool = False) -> None:
+        """Finally-path. Abort on cancel/idle; never cut a happy-path drain."""
+        if self.done:
+            return
+        if not force_abort and self._finished and self.audible and not self._aborted:
+            logger.warning(
+                "streaming TTS still playing at turn exit; leaving drain in progress"
+            )
+            return
+        self.abort("cleanup")
+        try:
+            await self.wait_complete(timeout=2.0)
+        except Exception:
+            pass

@@ -485,6 +485,41 @@ class TestVoiceReceiver:
         assert len(completed) == 0
 
 
+    def test_drain_for_live_deltas_during_speech_completed_after_silence(self):
+        """drain_for_live emits new bytes while speaking, then completed + watermark reset."""
+        receiver = self._make_receiver()
+        receiver.map_ssrc(100, 42)
+        watermarks = {}
+        chunk = b"\x01" * 48000
+        receiver._buffers[100] = bytearray(chunk)
+        receiver._last_packet_time[100] = time.monotonic()
+
+        deltas, completed = receiver.drain_for_live(watermarks)
+        assert completed == []
+        assert len(deltas) == 1
+        user_id, pcm = deltas[0]
+        assert user_id == 42
+        assert pcm == chunk
+        assert watermarks[100] == len(chunk)
+
+        extra = b"\x02" * 48000
+        receiver._buffers[100].extend(extra)
+        deltas, completed = receiver.drain_for_live(watermarks)
+        assert completed == []
+        assert deltas == [(42, extra)]
+        assert watermarks[100] == 96000
+
+        receiver._last_packet_time[100] = time.monotonic() - 3.0
+        deltas, completed = receiver.drain_for_live(watermarks)
+        assert deltas == []
+        assert len(completed) == 1
+        user_id, pcm = completed[0]
+        assert user_id == 42
+        assert len(pcm) == 96000
+        assert watermarks.get(100, 0) == 0
+        assert len(receiver._buffers[100]) == 0
+
+
     def test_ffmpeg_resolver_finds_winget_install_when_not_on_path(self, monkeypatch, tmp_path):
         """Windows winget installs ffmpeg outside PATH; Discord voice should still find it."""
         from plugins.platforms.discord import ffmpeg_utils
@@ -920,7 +955,111 @@ class TestDiscordVoiceChannelMethods:
         callback.assert_called_once_with(guild_id=111, user_id=42, transcript="Hello")
 
 
-        # Should not raise
+    def _make_live_adapter(self):
+        adapter = self._make_adapter()
+        adapter._gemini_live_checked = True
+        adapter._live_wm = {}
+        adapter._is_allowed_user = MagicMock(return_value=True)
+        adapter._reset_voice_timeout = MagicMock()
+        adapter._client.get_guild = MagicMock(return_value=None)
+        adapter._voice_input_callback = AsyncMock()
+        return adapter
+
+    @pytest.mark.asyncio
+    async def test_live_listen_finalize_emits_without_file_stt(self):
+        """Live finalize text goes to the callback; file STT is not called."""
+        adapter = self._make_live_adapter()
+        bridge = MagicMock()
+        bridge.send_deltas = AsyncMock()
+        bridge.finalize = AsyncMock(return_value="Hallo daar")
+        adapter._gemini_live = bridge
+
+        receiver = MagicMock()
+        receiver._running = True
+        receiver._paused = False
+        receiver.drain_for_live.return_value = ([], [(42, b"pcm-full")])
+        adapter._voice_receivers[111] = receiver
+
+        async def _sleep(_t):
+            receiver._running = False
+
+        with patch("asyncio.sleep", _sleep), \
+             patch("tools.transcription_tools.transcribe_audio") as transcribe:
+            await adapter._voice_listen_loop(111)
+
+        bridge.finalize.assert_awaited_once_with(111, 42)
+        adapter._voice_input_callback.assert_awaited_once_with(
+            guild_id=111, user_id=42, transcript="Hallo daar",
+        )
+        transcribe.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_live_listen_empty_finalize_falls_back_to_process_voice_input(self, caplog):
+        """Empty live finalize uses the existing file-STT path."""
+        import logging
+
+        adapter = self._make_live_adapter()
+        bridge = MagicMock()
+        bridge.send_deltas = AsyncMock()
+        bridge.finalize = AsyncMock(return_value="")
+        adapter._gemini_live = bridge
+
+        receiver = MagicMock()
+        receiver._running = True
+        receiver._paused = False
+        receiver.drain_for_live.return_value = ([], [(42, b"pcm-full")])
+        adapter._voice_receivers[111] = receiver
+
+        process = AsyncMock()
+        adapter._process_voice_input = process
+
+        async def _sleep(_t):
+            receiver._running = False
+
+        with patch("asyncio.sleep", _sleep), caplog.at_level(logging.WARNING):
+            await adapter._voice_listen_loop(111)
+
+        process.assert_awaited_once_with(111, 42, b"pcm-full")
+        adapter._voice_input_callback.assert_not_awaited()
+        assert any(
+            "gemini-live:" in rec.getMessage() and "empty" in rec.getMessage().lower()
+            for rec in caplog.records
+        )
+
+
+    def test_get_gemini_live_logs_info_when_disabled(self, caplog):
+        """First _get_gemini_live decision must INFO why live is off."""
+        import logging
+
+        adapter = self._make_adapter()
+        adapter._gemini_live_checked = False
+        adapter._gemini_live = None
+        mod = MagicMock()
+        mod.discord_live_stt_enabled.return_value = False
+        adapter._load_gemini_live_helper = MagicMock(return_value=mod)
+        with caplog.at_level(logging.INFO):
+            result = adapter._get_gemini_live()
+        assert result is None
+        assert any("gemini-live:" in rec.getMessage() for rec in caplog.records)
+        assert adapter._gemini_live_checked is True
+
+    def test_get_gemini_live_logs_info_when_bridge_ready(self, caplog):
+        """First _get_gemini_live decision must INFO when the bridge is on."""
+        import logging
+
+        adapter = self._make_adapter()
+        adapter._gemini_live_checked = False
+        adapter._gemini_live = None
+        bridge = MagicMock()
+        mod = MagicMock()
+        mod.discord_live_stt_enabled.return_value = True
+        mod.try_build_bridge.return_value = bridge
+        adapter._load_gemini_live_helper = MagicMock(return_value=mod)
+        with caplog.at_level(logging.INFO):
+            result = adapter._get_gemini_live()
+        assert result is bridge
+        assert any("gemini-live:" in rec.getMessage() for rec in caplog.records)
+
 
 
 # =====================================================================

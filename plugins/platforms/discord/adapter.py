@@ -156,11 +156,13 @@ from gateway.platforms.helpers import (
 )
 from utils import atomic_json_write, env_float, env_int
 from gateway.platforms.base import (
+    AudioFormat,
     BasePlatformAdapter,
     MessageEvent,
     MessageType,
     ProcessingOutcome,
     SendResult,
+    StreamingTTSHandle,
     cache_image_from_url,
     cache_image_from_bytes,
     cache_audio_from_url,
@@ -861,38 +863,81 @@ class VoiceReceiver:
             pass
         return 0
 
+    def _take_completed_locked(self, now: float) -> list:
+        """Return completed utterances. Caller must already hold ``self._lock``."""
+        completed = []
+        ssrc_user_map = dict(self._ssrc_to_user)
+        ssrc_list = list(self._buffers.keys())
+
+        for ssrc in ssrc_list:
+            last_time = self._last_packet_time.get(ssrc, now)
+            silence_duration = now - last_time
+            buf = self._buffers[ssrc]
+            # 48kHz, 16-bit, stereo = 192000 bytes/sec
+            buf_duration = len(buf) / (self.SAMPLE_RATE * self.CHANNELS * 2)
+
+            if silence_duration >= self.SILENCE_THRESHOLD and buf_duration >= self.MIN_SPEECH_DURATION:
+                user_id = ssrc_user_map.get(ssrc, 0)
+                if not user_id:
+                    # SSRC not mapped (SPEAKING event missing after bot rejoin).
+                    # Infer from allowed users in the voice channel.
+                    user_id = self._infer_user_for_ssrc(ssrc)
+                if user_id:
+                    completed.append((user_id, bytes(buf)))
+                self._buffers[ssrc] = bytearray()
+                self._last_packet_time.pop(ssrc, None)
+            elif silence_duration >= self.SILENCE_THRESHOLD * 2:
+                # Stale buffer with no valid user — discard
+                self._buffers.pop(ssrc, None)
+                self._last_packet_time.pop(ssrc, None)
+
+        return completed
+
     def check_silence(self) -> list:
         """Return list of (user_id, pcm_bytes) for completed utterances."""
         now = time.monotonic()
         completed = []
 
         with self._lock:
-            ssrc_user_map = dict(self._ssrc_to_user)
-            ssrc_list = list(self._buffers.keys())
-
-            for ssrc in ssrc_list:
-                last_time = self._last_packet_time.get(ssrc, now)
-                silence_duration = now - last_time
-                buf = self._buffers[ssrc]
-                # 48kHz, 16-bit, stereo = 192000 bytes/sec
-                buf_duration = len(buf) / (self.SAMPLE_RATE * self.CHANNELS * 2)
-
-                if silence_duration >= self.SILENCE_THRESHOLD and buf_duration >= self.MIN_SPEECH_DURATION:
-                    user_id = ssrc_user_map.get(ssrc, 0)
-                    if not user_id:
-                        # SSRC not mapped (SPEAKING event missing after bot rejoin).
-                        # Infer from allowed users in the voice channel.
-                        user_id = self._infer_user_for_ssrc(ssrc)
-                    if user_id:
-                        completed.append((user_id, bytes(buf)))
-                    self._buffers[ssrc] = bytearray()
-                    self._last_packet_time.pop(ssrc, None)
-                elif silence_duration >= self.SILENCE_THRESHOLD * 2:
-                    # Stale buffer with no valid user — discard
-                    self._buffers.pop(ssrc, None)
-                    self._last_packet_time.pop(ssrc, None)
+            for item in self._take_completed_locked(now):
+                completed.append(item)
 
         return completed
+
+    def drain_for_live(self, watermarks: dict) -> tuple:
+        """Return ``(deltas, completed)`` for the Gemini live-STT path.
+
+        Under the same lock: first new bytes since each SSRC watermark, then
+        completed utterances. Watermarks of completed SSRCs are reset to 0.
+
+        *deltas* / *completed* are lists of ``(user_id, pcm48)``.
+        """
+        now = time.monotonic()
+        deltas = []
+
+        with self._lock:
+            ssrc_user_map = dict(self._ssrc_to_user)
+            for ssrc, buf in list(self._buffers.items()):
+                if not buf:
+                    continue
+                mark = watermarks.get(ssrc, 0)
+                if mark > len(buf):
+                    mark = 0
+                if len(buf) > mark:
+                    user_id = ssrc_user_map.get(ssrc, 0)
+                    if not user_id:
+                        user_id = self._infer_user_for_ssrc(ssrc)
+                        if user_id:
+                            ssrc_user_map[ssrc] = user_id
+                    if user_id:
+                        deltas.append((user_id, bytes(buf[mark:])))
+                        watermarks[ssrc] = len(buf)
+            completed = self._take_completed_locked(now)
+            for ssrc in list(watermarks.keys()):
+                buf = self._buffers.get(ssrc)
+                if not buf:
+                    watermarks[ssrc] = 0
+            return deltas, completed
 
     def flush_pending(self) -> list:
         """Return buffered utterances that have not yet reached silence."""
@@ -1102,6 +1147,10 @@ class DiscordAdapter(BasePlatformAdapter):
         self._voice_listen_tasks: Dict[int, asyncio.Task] = {}  # guild_id -> listen loop
         self._voice_input_callback: Optional[Callable] = None  # set by run.py
         self._on_voice_disconnect: Optional[Callable] = None  # set by run.py
+        # Lazy Gemini live-STT bridge (None until first listen tick / disabled).
+        self._gemini_live = None
+        self._gemini_live_checked = False
+        self._live_wm: Dict[int, dict] = {}  # guild_id -> {ssrc: byte_offset}
         # Resolves the current voice-reply mode ("off"|"voice_only"|"all") for a
         # linked text-channel id; set by run.py. Lets the inactivity timer leave
         # the bot in the channel when the user deliberately picked text-only
@@ -1422,6 +1471,10 @@ class DiscordAdapter(BasePlatformAdapter):
             @self._client.event
             async def on_thread_update(before, after):
                 await adapter_self._on_platform_thread_update(before, after)
+
+            @self._client.event
+            async def on_raw_reaction_add(payload):
+                await adapter_self._on_platform_reaction_add(payload)
 
             @self._client.event
             async def on_voice_state_update(member, before, after):
@@ -1811,6 +1864,108 @@ class DiscordAdapter(BasePlatformAdapter):
             )
             return
         await self._fire_platform_event(event, source)
+
+    _REACTION_EMOJI_TEXT = {
+        "thumbsup": "👍", "+1": "👍", "👍": "👍",
+        "thumbsdown": "👎", "-1": "👎", "👎": "👎",
+    }
+
+    async def _on_platform_reaction_add(self, payload) -> None:
+        """Normalize ``on_raw_reaction_add`` into a synthetic agent turn.
+
+        👍/👎 reactions on the bot's own messages are routed as a plain
+        text message (``reaction:added:<emoji>``) so the agent can treat
+        them as lightweight feedback. Other emoji are ignored.
+        """
+        try:
+            if self._client is None or self._client.user is None:
+                return
+            user_id = str(getattr(payload, "user_id", "") or "")
+            if not user_id or user_id == str(self._client.user.id):
+                return
+
+            emoji = getattr(payload, "emoji", None)
+            name = str(getattr(emoji, "name", "") or "")
+            reaction_text = self._REACTION_EMOJI_TEXT.get(name)
+            if reaction_text is None and hasattr(emoji, "resolve_animated"):
+                reaction_text = self._REACTION_EMOJI_TEXT.get(str(emoji))
+            if reaction_text is None:
+                return
+            action = "added"
+
+            channel_id = str(getattr(payload, "channel_id", "") or "")
+            message_id = str(getattr(payload, "message_id", "") or "")
+            guild_id = str(getattr(payload, "guild_id", "") or "") or None
+            if not channel_id or not message_id:
+                return
+
+            reaction_handler = getattr(self, "_reaction_handler", None)
+            if reaction_handler is not None:
+                try:
+                    await reaction_handler({
+                        "platform": "discord",
+                        "event_name": f"reaction:{action}",
+                        "reaction": name,
+                        "user_id": user_id,
+                        "channel_id": channel_id,
+                        "message_ts": message_id,
+                        "raw_event": payload,
+                    })
+                except Exception:
+                    logger.debug(
+                        "[%s] reaction hook forwarding failed", self.name,
+                        exc_info=True,
+                    )
+
+            target_author_ok = False
+            reacted_message = None
+            channel = self._client.get_channel(int(channel_id)) if channel_id.isdigit() else None
+            if channel is not None:
+                try:
+                    reacted_message = await channel.fetch_message(int(message_id))
+                    target_author_ok = (
+                        getattr(reacted_message, "author", None) == self._client.user
+                    )
+                except Exception as e:
+                    logger.debug(
+                        "[%s] reaction target lookup failed for %s: %s",
+                        self.name, message_id, e,
+                    )
+            if not target_author_ok:
+                return
+
+            thread_id, chat_for_source = None, channel_id
+            chan_obj = getattr(reacted_message, "channel", None) or channel
+            is_thread_chan = isinstance(chan_obj, getattr(discord, "Thread", ()))
+            if is_thread_chan:
+                thread_id = str(getattr(chan_obj, "id", "") or "")
+
+            member = getattr(payload, "member", None)
+            user_repr = member if member is not None else None
+            if not self._is_allowed_user(user_id, user_repr, guild=None, is_dm=False,
+                                         channel_ids={chat_for_source}):
+                return
+
+            source = self.build_source(
+                chat_id=chat_for_source,
+                chat_type="thread" if thread_id else "group",
+                user_id=user_id,
+                user_name=getattr(user_repr, "display_name", None),
+                thread_id=thread_id,
+                guild_id=guild_id,
+                message_id=message_id,
+            )
+            event = MessageEvent(
+                text=f"reaction:{action}:{reaction_text}",
+                message_type=MessageType.TEXT,
+                source=source,
+                raw_message=reacted_message,
+                message_id=f"reaction-{message_id}-{name}-{user_id}",
+                timestamp=getattr(reacted_message, "created_at", None),
+            )
+            await self.handle_message(event)
+        except Exception:
+            logger.debug("[%s] reaction normalize error", self.name, exc_info=True)
 
     async def _on_platform_thread_create(self, thread) -> None:
         """Normalize ``on_thread_create`` into event_type ``thread_created``."""
@@ -4172,11 +4327,11 @@ class DiscordAdapter(BasePlatformAdapter):
         When the bot is in a voice channel for this chat's guild, play
         directly in the VC instead of sending as a file attachment.
         """
-        for gid, text_ch_id in self._voice_text_channels.items():
-            if str(text_ch_id) == str(chat_id) and self.is_in_voice_channel(gid):
-                logger.info("[%s] Playing TTS in voice channel (guild=%d)", self.name, gid)
-                success = await self.play_in_voice_channel(gid, audio_path)
-                return SendResult(success=success)
+        gid = self._guild_id_for_voice_chat(chat_id)
+        if gid is not None and self.is_in_voice_channel(gid):
+            logger.info("[%s] Playing TTS in voice channel (guild=%d)", self.name, gid)
+            success = await self.play_in_voice_channel(gid, audio_path)
+            return SendResult(success=success)
         return await self.send_voice(chat_id=chat_id, audio_path=audio_path, **kwargs)
 
     async def send_voice(
@@ -4626,6 +4781,18 @@ class DiscordAdapter(BasePlatformAdapter):
                 if self._is_allowed_user(str(user_id), guild=guild, is_dm=False):
                     await self._process_voice_input(guild_id, user_id, pcm_data)
 
+            bridge = getattr(self, "_gemini_live", None)
+            if bridge is not None:
+                closer = getattr(bridge, "close_guild", None)
+                if closer is not None:
+                    try:
+                        await closer(guild_id)
+                    except Exception:
+                        logger.debug("gemini-live close_guild failed", exc_info=True)
+            wm = getattr(self, "_live_wm", None)
+            if isinstance(wm, dict):
+                wm.pop(guild_id, None)
+
             # Tear down the mixer (stops the continuous outgoing stream).
             if getattr(self, "_voice_mixers", None) is not None:
                 self._voice_mixers.pop(guild_id, None)
@@ -4812,6 +4979,258 @@ class DiscordAdapter(BasePlatformAdapter):
         vc = self._voice_clients.get(guild_id)
         return vc is not None and vc.is_connected()
 
+    def _cached_text_channel(self, chat_id: str):
+        """Return a cached Discord channel for ``chat_id``, or None.
+
+        Cache-only (no ``fetch_channel``): streaming-TTS support is checked
+        on the hot path and must not hit the REST API.
+        """
+        client = getattr(self, "_client", None)
+        if client is None:
+            return None
+        try:
+            cid = int(chat_id)
+        except (TypeError, ValueError):
+            return None
+        getter = getattr(client, "get_channel", None)
+        if not callable(getter):
+            return None
+        try:
+            return getter(cid)
+        except Exception:
+            return None
+
+    def _guild_id_for_voice_chat(self, chat_id: str) -> Optional[int]:
+        """Return the guild bound to this text chat for voice, or None.
+
+        Discord threads have their own channel id. ``/voice join`` stores the
+        parent (or the thread) in ``_voice_text_channels``, so a later turn
+        whose ``chat_id`` is the thread must still resolve to the same guild
+        VC — otherwise streaming TTS silently skips and only whole-file TTS
+        (which uses ``event.guild``) plays.
+        """
+        chat_id_s = str(chat_id)
+        for gid, text_ch_id in self._voice_text_channels.items():
+            if str(text_ch_id) == chat_id_s:
+                return gid
+
+        for gid, source in getattr(self, "_voice_sources", {}).items():
+            if not isinstance(source, dict):
+                continue
+            if chat_id_s in {
+                str(source.get("chat_id") or ""),
+                str(source.get("thread_id") or ""),
+                str(source.get("parent_chat_id") or ""),
+            }:
+                return gid
+
+        channel = self._cached_text_channel(chat_id_s)
+        if channel is None:
+            return None
+        parent_id = getattr(channel, "parent_id", None)
+        if parent_id is not None:
+            for gid, text_ch_id in self._voice_text_channels.items():
+                if str(text_ch_id) == str(parent_id):
+                    return gid
+        guild = getattr(channel, "guild", None)
+        if guild is None:
+            return None
+        try:
+            gid = int(guild.id)
+        except (TypeError, ValueError):
+            return None
+        if gid in self._voice_text_channels or gid in self._voice_clients:
+            return gid
+        return None
+
+    def supports_streaming_tts(self, chat_id: str, audio_format: AudioFormat) -> bool:
+        """True only while a voice client is connected for this chat's guild."""
+        gid = self._guild_id_for_voice_chat(chat_id)
+        if gid is None:
+            return False
+        return self.is_in_voice_channel(gid)
+
+    async def begin_streaming_tts(
+        self,
+        chat_id: str,
+        audio_format: AudioFormat,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> Optional[StreamingTTSHandle]:
+        """Open PCM playback in the linked voice channel, or decline."""
+        gid = self._guild_id_for_voice_chat(chat_id)
+        if gid is None:
+            return None
+        vc = self._voice_clients.get(gid)
+        if not vc or not vc.is_connected():
+            return None
+
+        try:
+            from .streaming_pcm import DiscordStreamingTTSHandle, StreamingPCMSource
+        except ImportError:
+            from streaming_pcm import DiscordStreamingTTSHandle, StreamingPCMSource
+
+        source = StreamingPCMSource()
+        receiver = self._voice_receivers.get(gid)
+        if receiver is not None:
+            try:
+                receiver.pause()
+            except Exception:
+                receiver._paused = True
+
+        self._cancel_voice_timeout(gid)
+
+        handle = DiscordStreamingTTSHandle(
+            chat_id=chat_id,
+            audio_format=audio_format,
+            guild_id=gid,
+            source=source,
+            voice_client=vc,
+            receiver=receiver,
+        )
+
+        lead = b""
+        try:
+            lead = self._lead_silence_bytes()
+        except Exception:
+            lead = b""
+        if lead:
+            source.write(lead)
+
+        mixer = None
+        mixers = getattr(self, "_voice_mixers", None)
+        if mixers:
+            mixer = mixers.get(gid)
+        if mixer is not None:
+            try:
+                gain = float((getattr(self, "_voice_fx_cfg", None) or {}).get("speech_gain", 1.0))
+                mixer.play_speech_source(source, gain=gain)
+                handle.mixer = mixer
+            except Exception as exc:
+                logger.warning("streaming TTS mixer attach failed: %s", exc)
+                mixer = None
+                handle.mixer = None
+
+        if handle.mixer is None:
+            try:
+                wait_start = time.monotonic()
+                while vc.is_playing():
+                    if time.monotonic() - wait_start > 2.0:
+                        vc.stop()
+                        break
+                    await asyncio.sleep(0.05)
+
+                def _after(error):
+                    if error:
+                        logger.error("streaming TTS playback error: %s", error)
+
+                vc.play(source, after=_after)
+            except Exception as exc:
+                logger.warning("streaming TTS vc.play failed: %s", exc)
+                if receiver is not None:
+                    try:
+                        receiver.resume()
+                    except Exception:
+                        receiver._paused = False
+                self._reset_voice_timeout(gid)
+                return None
+
+        return handle
+
+    async def write_streaming_tts(self, handle: StreamingTTSHandle, chunk: bytes) -> None:
+        if handle is None or handle.aborted or getattr(handle, "closed", False):
+            return
+        source = getattr(handle, "source", None)
+        if source is None or getattr(source, "aborted", False):
+            return
+        if not chunk:
+            return
+        fmt = getattr(handle, "audio_format", None) or AudioFormat()
+        try:
+            source.write_pcm(chunk, fmt)
+        except Exception as exc:
+            logger.debug("write_streaming_tts convert/write failed: %s", exc)
+
+    async def finish_streaming_tts(
+        self, handle: StreamingTTSHandle, *, interrupted: bool = False,
+    ) -> None:
+        await self._close_streaming_tts(handle, abort=False)
+
+    async def abort_streaming_tts(
+        self, handle: StreamingTTSHandle, error: Optional[str] = None,
+    ) -> None:
+        await self._close_streaming_tts(handle, abort=True, error=error)
+
+    async def _close_streaming_tts(
+        self,
+        handle: Optional[StreamingTTSHandle],
+        *,
+        abort: bool,
+        error: Optional[str] = None,
+    ) -> None:
+        if handle is None:
+            return
+        already_closed = bool(getattr(handle, "closed", False))
+        if already_closed and not abort:
+            return
+        if abort and handle.aborted and already_closed:
+            return
+
+        handle.closed = True  # type: ignore[attr-defined]
+        source = getattr(handle, "source", None)
+        vc = getattr(handle, "voice_client", None)
+        mixer = getattr(handle, "mixer", None)
+        gid = getattr(handle, "guild_id", None)
+
+        try:
+            if abort:
+                handle.aborted = True
+                if source is not None:
+                    source.abort()
+                if mixer is not None:
+                    try:
+                        mixer.stop_speech()
+                    except Exception:
+                        pass
+                elif vc is not None:
+                    try:
+                        if vc.is_playing():
+                            vc.stop()
+                    except Exception:
+                        pass
+            else:
+                if source is not None:
+                    source.mark_finished()
+                should_wait = False
+                if mixer is not None:
+                    should_wait = True
+                elif vc is not None:
+                    try:
+                        should_wait = bool(vc.is_playing())
+                    except Exception:
+                        should_wait = False
+                if should_wait and source is not None:
+                    timeout = 30.0
+                    try:
+                        timeout = min(float(self._playback_timeout_limit()), 60.0)
+                    except Exception:
+                        pass
+                    await asyncio.to_thread(source.wait_drained, timeout)
+        finally:
+            receiver = getattr(handle, "receiver", None)
+            if receiver is not None:
+                try:
+                    receiver.resume()
+                except Exception:
+                    try:
+                        receiver._paused = False
+                    except Exception:
+                        pass
+            if gid is not None:
+                try:
+                    self._reset_voice_timeout(gid)
+                except Exception:
+                    pass
+
     def get_voice_channel_info(self, guild_id: int) -> Optional[Dict[str, Any]]:
         """Return voice channel awareness info for the given guild.
 
@@ -4910,33 +5329,126 @@ class DiscordAdapter(BasePlatformAdapter):
                     except Exception:
                         pass
 
-                completed = receiver.check_silence()
                 # Voice inputs always originate from a specific guild
                 # (guild_id is in scope). Pass it so role checks are
                 # guild-scoped and not cross-guild.
                 _vc_guild = self._client.get_guild(guild_id) if self._client is not None else None
-                for user_id, pcm_data in completed:
-                    if not self._is_allowed_user(
-                        str(user_id),
-                        guild=_vc_guild,
-                        is_dm=False,
-                    ):
-                        continue
-                    # A user speaking to the bot is activity too — not just the
-                    # bot's own playback. Reset the inactivity timer so an active
-                    # listener isn't disconnected mid-conversation (this also
-                    # covers voice-on text-only sessions that never play audio).
-                    self._reset_voice_timeout(guild_id)
-                    await self._process_voice_input(guild_id, user_id, pcm_data)
+                live = self._get_gemini_live()
+                if live is not None:
+                    if getattr(self, "_live_wm", None) is None:
+                        self._live_wm = {}
+                    wm = self._live_wm.setdefault(guild_id, {})
+                    deltas, completed = receiver.drain_for_live(wm)
+                    if deltas and not receiver._paused:
+                        try:
+                            await live.send_deltas(guild_id, deltas)
+                        except Exception as e:
+                            logger.warning("gemini-live send_deltas failed: %s", e)
+                    for user_id, pcm_data in completed:
+                        if not self._is_allowed_user(
+                            str(user_id),
+                            guild=_vc_guild,
+                            is_dm=False,
+                        ):
+                            continue
+                        self._reset_voice_timeout(guild_id)
+                        try:
+                            transcript = ""
+                            try:
+                                transcript = (await live.finalize(guild_id, user_id) or "").strip()
+                            except Exception as e:
+                                logger.warning("gemini-live finalize failed: %s", e)
+                            if transcript:
+                                await self._emit_voice_transcript(guild_id, user_id, transcript)
+                            else:
+                                logger.warning(
+                                    "gemini-live: empty finalize, falling back to file STT"
+                                )
+                                await self._process_voice_input(guild_id, user_id, pcm_data)
+                        except Exception as e:
+                            logger.warning(
+                                "Voice input processing failed: %s", e, exc_info=True,
+                            )
+                else:
+                    completed = receiver.check_silence()
+                    for user_id, pcm_data in completed:
+                        if not self._is_allowed_user(
+                            str(user_id),
+                            guild=_vc_guild,
+                            is_dm=False,
+                        ):
+                            continue
+                        # A user speaking to the bot is activity too — not just the
+                        # bot's own playback. Reset the inactivity timer so an active
+                        # listener isn't disconnected mid-conversation (this also
+                        # covers voice-on text-only sessions that never play audio).
+                        self._reset_voice_timeout(guild_id)
+                        await self._process_voice_input(guild_id, user_id, pcm_data)
         except asyncio.CancelledError:
             pass
         except Exception as e:
             logger.error("Voice listen loop error: %s", e, exc_info=True)
 
-    async def _process_voice_input(self, guild_id: int, user_id: int, pcm_data: bytes):
-        """Convert PCM -> WAV -> STT -> callback."""
+    def _load_gemini_live_helper(self):
+        """Load ~/.hermes/scripts/gemini_live_stt.py via importlib (outside the repo)."""
+        import importlib.util
+
+        from hermes_constants import get_hermes_home
+
+        home = get_hermes_home()
+        path = home / "scripts" / "gemini_live_stt.py"
+        if not path.is_file() and home.parent.name == "profiles":
+            # Helper lives in the default Hermes home so it survives git pull
+            # and is shared across profiles.
+            path = home.parent.parent / "scripts" / "gemini_live_stt.py"
+        spec = importlib.util.spec_from_file_location("gemini_live_stt", path)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def _get_gemini_live(self):
+        """Lazy-build the live STT bridge when ``stt.discord_live`` is on."""
+        if getattr(self, "_gemini_live_checked", False):
+            return getattr(self, "_gemini_live", None)
+        self._gemini_live_checked = True
+        self._gemini_live = None
+        try:
+            mod = self._load_gemini_live_helper()
+            if mod is None:
+                logger.info("gemini-live: off (helper not loaded)")
+                return None
+            if not mod.discord_live_stt_enabled():
+                logger.info("gemini-live: off (stt.discord_live is off)")
+                return None
+            self._gemini_live = mod.try_build_bridge()
+            if self._gemini_live is None:
+                logger.info("gemini-live: off (bridge not built)")
+            else:
+                logger.info("gemini-live: on (bridge ready)")
+        except Exception as e:
+            logger.warning("gemini-live helper load failed: %s", e)
+            self._gemini_live = None
+        return self._gemini_live
+
+    async def _emit_voice_transcript(self, guild_id: int, user_id: int, transcript: str):
+        """Post-STT callback + whisper-hallucination filter."""
         from tools.voice_mode import is_whisper_hallucination
 
+        transcript = (transcript or "").strip()
+        if not transcript or is_whisper_hallucination(transcript):
+            return
+        logger.info("Voice input from user %d: %s", user_id, transcript[:100])
+        if self._voice_input_callback:
+            await self._voice_input_callback(
+                guild_id=guild_id,
+                user_id=user_id,
+                transcript=transcript,
+            )
+
+    async def _process_voice_input(self, guild_id: int, user_id: int, pcm_data: bytes):
+        """Convert PCM -> WAV -> STT -> callback."""
         tmp_f = tempfile.NamedTemporaryFile(suffix=".wav", prefix="vc_listen_", delete=False)
         wav_path = tmp_f.name
         tmp_f.close()
@@ -4949,17 +5461,7 @@ class DiscordAdapter(BasePlatformAdapter):
             if not result.get("success"):
                 return
             transcript = result.get("transcript", "").strip()
-            if not transcript or is_whisper_hallucination(transcript):
-                return
-
-            logger.info("Voice input from user %d: %s", user_id, transcript[:100])
-
-            if self._voice_input_callback:
-                await self._voice_input_callback(
-                    guild_id=guild_id,
-                    user_id=user_id,
-                    transcript=transcript,
-                )
+            await self._emit_voice_transcript(guild_id, user_id, transcript)
         except Exception as e:
             # CalledProcessError from pcm_to_wav carries ffmpeg's captured
             # stderr — surface it, or the log only says "exit status N".
@@ -8166,7 +8668,12 @@ class DiscordAdapter(BasePlatformAdapter):
         auto_threaded_channel = None
         if not is_thread and not isinstance(message.channel, discord.DMChannel):
             no_thread_channels = self._get_no_thread_channels()
-            skip_thread = bool(channel_keys & no_thread_channels) or is_free_channel
+            # Free-response stays inline for casual chat, but an explicit
+            # @mention still opens a thread (deliberate conversation start).
+            # no_thread_channels always wins.
+            skip_thread = bool(channel_keys & no_thread_channels) or (
+                is_free_channel and not mention_prefix
+            )
             auto_thread = os.getenv("DISCORD_AUTO_THREAD", "true").lower() in {"true", "1", "yes"}
             is_reply_message = getattr(message, "type", None) == discord.MessageType.reply
             if auto_thread and not skip_thread and not is_voice_linked_channel and not is_reply_message:

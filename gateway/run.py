@@ -27232,6 +27232,23 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             _process_baseline = getattr(
                 running_agent, "_gateway_turn_process_baseline", None
             )
+        # /stop, /reset, /new: cut playing streaming TTS the same way barge-in
+        # does (consumer.abort → adapter.abort_streaming_tts → source.abort +
+        # mixer.stop_speech). Must run before happy-path finalize() drains.
+        _stts = (
+            getattr(_iac_state.turn, "streaming_tts_consumer", None)
+            if _iac_state is not None
+            else None
+        )
+        if _stts is not None:
+            try:
+                _stts.abort(invalidation_reason or interrupt_reason or "stop")
+            except Exception:
+                logger.debug(
+                    "streaming TTS abort on interrupt failed", exc_info=True
+                )
+            if _iac_state is not None:
+                _iac_state.turn.streaming_tts_consumer = None
         # Bump the generation *before* scheduling the reap thread and capture
         # the post-bump value: task_id is session-scoped (task_id ==
         # session_id), so if a replacement turn claims this session and
@@ -29192,17 +29209,45 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # NameError: the outer interrupt / finalisation paths reference the
         # consumer via ``streaming_tts_consumer_holder[0]``.
         #
-        # Gates: voice input, auto-TTS enabled for this chat, adapter
-        # supports streaming, and a usable streaming TTS provider configured.
+        # Gates: auto-TTS enabled for this chat (or its Discord parent
+        # channel), plus either voice input or an adapter that can stream
+        # into the guild VC. Typed messages in a thread after ``/voice join``
+        # must still attach — whole-file TTS already does, via guild_id on
+        # the event. Restricting attach to voice input left the consumer
+        # unstarted (no WS, no INFO) while the file fallback still spoke.
         _stts_adapter = self._adapter_for_source(source)
         _is_voice_input = (
             message_type is not None
             and str(getattr(message_type, "value", message_type)).lower() == "voice"
         )
+        _stts_auto_tts = False
+        _stts_streaming_ok = False
+        if _stts_adapter is not None:
+            try:
+                _stts_auto_tts = bool(
+                    _stts_adapter._should_auto_tts_for_chat(source.chat_id)
+                )
+                if not _stts_auto_tts:
+                    _stts_parent = getattr(source, "parent_chat_id", None)
+                    if _stts_parent:
+                        _stts_auto_tts = bool(
+                            _stts_adapter._should_auto_tts_for_chat(str(_stts_parent))
+                        )
+            except Exception:
+                _stts_auto_tts = False
+            try:
+                from gateway.platforms.base import AudioFormat as _SttsAudioFormat
+                _stts_streaming_ok = bool(
+                    _stts_adapter.supports_streaming_tts(
+                        source.chat_id, _SttsAudioFormat()
+                    )
+                )
+            except Exception:
+                _stts_streaming_ok = False
         if (
             _stts_adapter is not None
-            and _is_voice_input
-            and _stts_adapter._should_auto_tts_for_chat(source.chat_id)
+            and _stts_auto_tts
+            and (_is_voice_input or _stts_streaming_ok)
         ):
             try:
                 from gateway.streaming_tts_consumer import StreamingTTSConsumer
@@ -29219,6 +29264,10 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 if _stts_consumer.active:
                     streaming_tts_consumer_holder[0] = _stts_consumer
                     _stts_consumer.start()
+                    if session_key:
+                        self._session_state(
+                            session_key
+                        ).turn.streaming_tts_consumer = _stts_consumer
                 # else: consumer inactive (no streaming provider) — leave
                 # the holder as None so the whole-file fallback path runs.
             except Exception as _stts_err:
@@ -29846,24 +29895,21 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             #
             # finish() is called from the outer event-loop thread (not the
             # executor worker) so early returns from run_sync are also
-            # finalised.  wait_complete() drains queued audio; on timeout
-            # the consumer is aborted unconditionally — if audio was
-            # audible, suppression is preserved so the gateway does not
-            # replay from the beginning; if no audio was audible, the
-            # whole-file fallback path is permitted.
+            # finalised.  finalize() waits up to the adapter playback cap
+            # (min(playback_timeout, 60s)).  If audio is still playing after
+            # that, drain (mark_finished + wait_drained) instead of abort —
+            # a hard 10s abort was cutting Discord speech mid-paragraph.
+            # Hard abort only when nothing is playing, or on /stop.
             _stts = streaming_tts_consumer_holder[0]
             if _stts is not None:
-                _stts.finish()
                 try:
-                    await _stts.wait_complete(timeout=10.0)
+                    if getattr(_stts, "_aborted", False):
+                        # /stop (or barge-in) already cut playback — do not drain.
+                        await _stts.wait_complete(timeout=2.0)
+                    else:
+                        await _stts.finalize(adapter)
                 except Exception as _stts_done_err:
-                    logger.debug("streaming TTS wait_complete error: %s", _stts_done_err)
-                if not _stts.done:
-                    # Timeout before or after audible audio: abort to free
-                    # the consumer task.  Audible streams retain suppression;
-                    # silent streams remain eligible for whole-file fallback.
-                    _stts.abort("streaming TTS finalisation timeout")
-                    await _stts.wait_complete(timeout=2.0)
+                    logger.debug("streaming TTS finalize error: %s", _stts_done_err)
                 if _stts.suppress_whole_file and adapter is not None:
                     _mark_turn = getattr(adapter, "_mark_streaming_tts_completed_turn", None)
                     if callable(_mark_turn):
@@ -30216,14 +30262,21 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         except asyncio.CancelledError:
                             pass
             
-            # Unconditional abort + bounded wait for the streaming-TTS
-            # consumer (#60671 hardening).  Covers cancellation / exception
-            # paths where the normal finalisation block was skipped.
+            # Streaming-TTS cleanup.  Happy-path finalize() already ran:
+            # if audio is still draining, do NOT abort (that cut Discord
+            # speech mid-paragraph).  Hard abort when /stop already aborted
+            # the consumer, on CancelledError, or when finalize never ran
+            # (exception before finish).
             _stts_finally = streaming_tts_consumer_holder[0]
             if _stts_finally is not None and not _stts_finally.done:
-                _stts_finally.abort("cleanup")
+                _stts_exc = sys.exc_info()[1]
+                _stts_force = (
+                    getattr(_stts_finally, "_aborted", False)
+                    or isinstance(_stts_exc, asyncio.CancelledError)
+                    or (_stts_exc is not None and not _stts_finally.finished)
+                )
                 try:
-                    await _stts_finally.wait_complete(timeout=2.0)
+                    await _stts_finally.cleanup(force_abort=_stts_force)
                 except Exception:
                     pass
 
