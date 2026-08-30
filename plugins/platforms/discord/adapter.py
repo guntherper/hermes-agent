@@ -1509,6 +1509,10 @@ class DiscordAdapter(BasePlatformAdapter):
                         guild_id,
                     )
 
+            @self._client.listen("on_interaction")
+            async def on_inbox_mail_interaction(interaction):
+                await adapter_self._on_inbox_mail_interaction(interaction)
+
             # Register slash commands
             if self._slash_commands:
                 self._register_slash_commands()
@@ -3588,6 +3592,18 @@ class DiscordAdapter(BasePlatformAdapter):
         kept.append(notice)
         return kept
 
+    async def _on_inbox_mail_interaction(self, interaction) -> None:
+        """Persistent click path for ```inbox-acties``` knoppen (cron REST + live)."""
+        custom_id = _inbox_mail_custom_id(interaction)
+        if not custom_id.startswith("inboxmail:"):
+            return
+        await _dispatch_inbox_mail_click(
+            interaction,
+            custom_id,
+            self._allowed_user_ids,
+            self._allowed_role_ids,
+        )
+
     async def send(
         self,
         chat_id: str,
@@ -3665,6 +3681,19 @@ class DiscordAdapter(BasePlatformAdapter):
                 return result
 
             # Format and split message if needed
+            inbox_view = None
+            if "inbox-acties" in (content or ""):
+                stripped, _components, payload = _maybe_inbox_mail_payload(content)
+                content = stripped
+                if payload:
+                    try:
+                        inbox_view = InboxMailView(
+                            payload,
+                            allowed_user_ids=self._allowed_user_ids,
+                            allowed_role_ids=self._allowed_role_ids,
+                        )
+                    except Exception:
+                        logger.exception("[%s] inbox-mail view bouwen mislukt", self.name)
             formatted = self.format_message(content)
             chunks = self._cap_split_chunks(
                 self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)
@@ -3674,16 +3703,17 @@ class DiscordAdapter(BasePlatformAdapter):
             # Build the reference from ids — no fetch_message round trip.
             reference = self._reply_reference_for_send(reply_to, channel)
 
+            last_chunk = len(chunks) - 1
             for i, chunk in enumerate(chunks):
                 if self._reply_to_mode == "all":
                     chunk_reference = reference
                 else:  # "first" (default) or "off"
                     chunk_reference = reference if i == 0 else None
+                send_kwargs = {"content": chunk, "reference": chunk_reference}
+                if inbox_view is not None and i == last_chunk:
+                    send_kwargs["view"] = inbox_view
                 try:
-                    msg = await channel.send(
-                        content=chunk,
-                        reference=chunk_reference,
-                    )
+                    msg = await channel.send(**send_kwargs)
                 except Exception as e:
                     err_text = str(e)
                     if (
@@ -3702,10 +3732,8 @@ class DiscordAdapter(BasePlatformAdapter):
                             reply_to,
                         )
                         reference = None
-                        msg = await channel.send(
-                            content=chunk,
-                            reference=None,
-                        )
+                        send_kwargs["reference"] = None
+                        msg = await channel.send(**send_kwargs)
                     else:
                         raise
                 message_ids.append(str(msg.id))
@@ -9327,7 +9355,7 @@ def _define_discord_view_classes() -> None:
     lazy install sets DISCORD_AVAILABLE=True but leaves the classes
     undefined, causing NameError on the first button interaction.
     """
-    global ExecApprovalView, SlashConfirmView, UpdatePromptView, ModelPickerView, ClarifyChoiceView, ChoicePickerView
+    global ExecApprovalView, SlashConfirmView, UpdatePromptView, ModelPickerView, ClarifyChoiceView, ChoicePickerView, InboxMailView
 
     class ExecApprovalView(discord.ui.View):
         """
@@ -10391,6 +10419,58 @@ def _define_discord_view_classes() -> None:
                     await msg.edit(embed=embed, view=self)
                 except Exception:
                     pass
+
+    class InboxMailView(discord.ui.View):
+        """Persistente knoppen voor Gmail-triage in #inbox.
+
+        timeout=None zodat de knoppen een gateway-herstart overleven.
+        Labels komen uit het actieblok van déze mail, geen vaste set.
+        Auth via ``_component_check_auth``.
+        """
+
+        def __init__(
+            self,
+            payload,
+            allowed_user_ids: set,
+            allowed_role_ids: Optional[set] = None,
+        ):
+            super().__init__(timeout=None)
+            self.payload = payload or {}
+            self.allowed_user_ids = allowed_user_ids
+            self.allowed_role_ids = allowed_role_ids or set()
+            from plugins.platforms.discord.inbox_mail import build_button_specs
+
+            style_map = {
+                1: discord.ButtonStyle.primary,
+                2: discord.ButtonStyle.secondary,
+                3: discord.ButtonStyle.success,
+                4: discord.ButtonStyle.danger,
+            }
+            for spec in build_button_specs(self.payload):
+                style = style_map.get(int(spec.get("style") or 2), discord.ButtonStyle.secondary)
+                button = discord.ui.Button(
+                    label=spec["label"],
+                    style=style,
+                    custom_id=spec["custom_id"],
+                )
+                button.callback = self._make_callback(spec["custom_id"])
+                self.add_item(button)
+
+        def _check_auth(self, interaction: "discord.Interaction") -> bool:
+            return _component_check_auth(
+                interaction, self.allowed_user_ids, self.allowed_role_ids,
+            )
+
+        def _make_callback(self, custom_id: str):
+            async def _callback(interaction: "discord.Interaction"):
+                await _dispatch_inbox_mail_click(
+                    interaction,
+                    custom_id,
+                    self.allowed_user_ids,
+                    self.allowed_role_ids,
+                )
+            return _callback
+
 if DISCORD_AVAILABLE:
     _define_discord_view_classes()
 
@@ -10411,6 +10491,77 @@ if DISCORD_AVAILABLE:
 _DISCORD_CHANNEL_TYPE_PROBE_CACHE: Dict[str, bool] = {}
 _DISCORD_STANDALONE_JSON_BODY_LIMIT_BYTES = 1 * 1024 * 1024
 _DISCORD_STANDALONE_ERROR_BODY_LIMIT_BYTES = 8 * 1024
+
+
+def _maybe_inbox_mail_payload(message: str) -> Tuple[str, Optional[list], Optional[dict]]:
+    """Strip ```inbox-acties``` and return Discord button rows, if present."""
+    if not message or "inbox-acties" not in message:
+        return message, None, None
+    try:
+        from plugins.platforms.discord import inbox_mail
+
+        delivery = inbox_mail.prepare_delivery(message)
+    except Exception:
+        logger.exception("inbox-mail knoppen: parse of state mislukt")
+        return message, None, None
+    components = delivery.get("components") or None
+    content = delivery.get("content") or message
+    return content, components, delivery.get("payload")
+
+
+def _inbox_mail_custom_id(interaction) -> str:
+    data = getattr(interaction, "data", None)
+    if isinstance(data, dict):
+        return str(data.get("custom_id") or "")
+    custom_id = getattr(data, "custom_id", None) if data is not None else None
+    if custom_id:
+        return str(custom_id)
+    return str(getattr(interaction, "custom_id", "") or "")
+
+
+async def _dispatch_inbox_mail_click(
+    interaction,
+    custom_id: str,
+    allowed_user_ids: set,
+    allowed_role_ids: Optional[set] = None,
+) -> bool:
+    """Handle an inboxmail: button. Returns True if this interaction was ours."""
+    if not str(custom_id or "").startswith("inboxmail:"):
+        return False
+    response = getattr(interaction, "response", None)
+    is_done = getattr(response, "is_done", None)
+    if callable(is_done) and is_done():
+        return True
+    if not _component_check_auth(interaction, allowed_user_ids, allowed_role_ids or set()):
+        if response is not None:
+            try:
+                await response.send_message("Je mag deze knop niet gebruiken.", ephemeral=True)
+            except Exception:
+                logger.debug("inbox-mail auth-weiger kon niet bevestigd worden", exc_info=True)
+        return True
+    try:
+        from plugins.platforms.discord.inbox_mail import handle_click
+
+        result = await asyncio.to_thread(handle_click, custom_id)
+        text = str((result or {}).get("message_nl") or "Ok.")
+    except Exception:
+        logger.exception("inbox-mail klik mislukt (%s)", custom_id)
+        text = "Dat is mislukt. Typ in #inbox wat je wilt."
+    if response is None:
+        return True
+    try:
+        await response.send_message(text)
+    except Exception:
+        followup = getattr(interaction, "followup", None)
+        send = getattr(followup, "send", None)
+        if callable(send):
+            try:
+                await send(text)
+            except Exception:
+                logger.exception("inbox-mail klik-antwoord mislukt")
+        else:
+            logger.exception("inbox-mail klik-antwoord mislukt")
+    return True
 
 
 def _remember_channel_is_forum(chat_id: str, is_forum: bool) -> None:
@@ -10555,6 +10706,14 @@ async def _standalone_send(
     except ImportError:
         return {"error": "aiohttp not installed. Run: pip install aiohttp"}
 
+    message, inbox_components, _inbox_payload = _maybe_inbox_mail_payload(message)
+
+    def _text_body(content: str) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"content": content}
+        if inbox_components:
+            body["components"] = inbox_components
+        return body
+
     token = (getattr(pconfig, "token", None) or "").strip()
     if not token:
         # Profile-scoped read: under multiplex the process env may hold a
@@ -10639,7 +10798,8 @@ async def _standalone_send(
                             {"id": str(idx), "filename": os.path.basename(path)}
                             for idx, path in enumerate(valid_media)
                         ]
-                        starter_message = {"content": (caption or message), "attachments": attachments_meta}
+                        starter_message = _text_body(caption or message)
+                        starter_message["attachments"] = attachments_meta
                         payload_json = json.dumps({"name": thread_name, "message": starter_message})
 
                         form = aiohttp.FormData()
@@ -10674,7 +10834,7 @@ async def _standalone_send(
                             headers=json_headers,
                             json={
                                 "name": thread_name,
-                                "message": {"content": message},
+                                "message": _text_body(message),
                             },
                             **_req_kw,
                         ) as resp:
@@ -10707,7 +10867,7 @@ async def _standalone_send(
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30), **_sess_kw) as session:
             # Send text message (skip if empty and media is present)
             if message.strip() or not media_files:
-                async with session.post(url, headers=json_headers, json={"content": message}, **_req_kw) as resp:
+                async with session.post(url, headers=json_headers, json=_text_body(message), **_req_kw) as resp:
                     if resp.status not in {200, 201}:
                         body = await _standalone_read_text_limited(
                             resp,
