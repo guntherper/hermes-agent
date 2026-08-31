@@ -434,3 +434,523 @@ def test_inbox_mail_view_is_persistent_and_uses_component_auth():
     interaction.user = type("U", (), {"id": 11111, "roles": []})()
     # Without allow-all env this still goes through _component_check_auth.
     assert isinstance(view._check_auth(interaction), bool)
+
+
+def test_remind_click_opens_menu_without_saving(tmp_path, monkeypatch):
+    from plugins.platforms.discord import inbox_mail as mod
+
+    monkeypatch.setattr(mod, "STATE_DIR", tmp_path / "inbox-mail")
+    payload = parse_action_blocks(CAMERA_TEXT)[0]
+    payload["acties"][1]["when"] = "ochtend"
+    mod.save_action_state(payload)
+    now = datetime(2026, 8, 30, 22, 10, tzinfo=ZoneInfo("Europe/Brussels"))
+    result = handle_click(
+        "inboxmail:1a053f8ded6c3796:herinner",
+        gmail_runner=lambda argv: (_ for _ in ()).throw(AssertionError(argv)),
+        now=now,
+    )
+    assert result["ok"] is True
+    assert result["mutated"] is False
+    assert result.get("show_remind_menu") is True
+    components = result.get("components") or []
+    assert len(components) == 2
+    buttons = components[0]["components"]
+    assert all(b["type"] == 2 for b in buttons)
+    select_row = components[1]["components"]
+    assert len(select_row) == 1
+    select = select_row[0]
+    assert select["type"] == 3
+    assert select["custom_id"] == "inboxmail:1a053f8ded6c3796:remindmenu"
+    assert [(o["label"], o["value"]) for o in select["options"]] == _COLD_MENU
+    assert not (tmp_path / "inbox-mail" / "reminders" / "1a053f8ded6c3796.json").exists()
+
+
+def test_remind_choice_morgen_08_saves_and_acks(tmp_path, monkeypatch):
+    mod = _inbox_mod(tmp_path, monkeypatch)
+    payload = parse_action_blocks(CAMERA_TEXT)[0]
+    mod.save_action_state(payload)
+    now = datetime(2026, 8, 30, 22, 10, tzinfo=_BZ)
+    result = mod.handle_remind_choice("1a053f8ded6c3796", "morgen-08", now=now)
+    assert result["ok"] is True
+    assert result["mutated"] is False
+    assert "Morgen 08:00" in result["message_nl"]
+    assert "camera" in result["message_nl"].lower()
+    assert "Zeg stop als het niet moet." in result["message_nl"]
+    saved = json.loads((tmp_path / "inbox-mail" / "reminders" / "1a053f8ded6c3796.json").read_text())
+    assert saved["due"].startswith("2026-08-31T08:00:00")
+    assert saved["onderwerp"] == "Fwd: camera's"
+    stats = json.loads((tmp_path / "inbox-mail" / "reminder_stats.json").read_text())
+    assert stats["keuzes"][-1]["patroon"] == "morgen-08"
+
+
+def test_remind_explicit_30m_stays_relative(tmp_path, monkeypatch):
+    mod = _inbox_mod(tmp_path, monkeypatch)
+    now = datetime(2026, 8, 30, 22, 10, tzinfo=_BZ)
+    due, fallback = mod.parse_eigen_tijd("30m", now)
+    assert fallback is False
+    assert due.strftime("%H:%M") == "22:40"
+    assert due.date() == now.date()
+
+
+def test_list_due_reminders_only_past(tmp_path, monkeypatch):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from plugins.platforms.discord import inbox_mail as mod
+
+    monkeypatch.setattr(mod, "STATE_DIR", tmp_path / "inbox-mail")
+    now = datetime(2026, 8, 31, 8, 1, tzinfo=ZoneInfo("Europe/Brussels"))
+    mod._save_reminder(
+        "due1",
+        datetime(2026, 8, 31, 8, 0, tzinfo=ZoneInfo("Europe/Brussels")),
+        "Herinner",
+        onderwerp="A",
+    )
+    mod._save_reminder(
+        "later1",
+        datetime(2026, 8, 31, 9, 0, tzinfo=ZoneInfo("Europe/Brussels")),
+        "Herinner",
+        onderwerp="B",
+    )
+    due = mod.list_due_reminders(now)
+    assert [d["gmail_id"] for d in due] == ["due1"]
+    mod.mark_reminder_fired("due1")
+    assert mod.list_due_reminders(now) == []
+
+
+# ── Zelflerend «Herinner later»-menu ─────────────────────────────────────────
+
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+_BZ = ZoneInfo("Europe/Brussels")
+_COLD_MENU = [
+    ("Morgen 08:00 (default)", "morgen-08"),
+    ("Over 2 uur", "over2u"),
+    ("Vanavond 20:00", "vanavond-20"),
+    ("Volgende week maandag 08:00", "weekma-08"),
+    ("Eigen tijd…", "eigen"),
+]
+
+
+def _inbox_mod(tmp_path, monkeypatch):
+    from plugins.platforms.discord import inbox_mail as mod
+
+    monkeypatch.setattr(mod, "STATE_DIR", tmp_path / "inbox-mail")
+    return mod
+
+
+def _pairs(opts):
+    return [(o["label"], o["value"]) for o in opts]
+
+
+def _keuze(patroon: str, at: datetime) -> dict:
+    return {"patroon": patroon, "at": at.isoformat()}
+
+
+def test_remind_menu_cold_start_is_exact_five_seeds(tmp_path, monkeypatch):
+    mod = _inbox_mod(tmp_path, monkeypatch)
+    now = datetime(2026, 8, 31, 10, 0, tzinfo=_BZ)
+    opts = mod.build_remind_menu_options(now)
+    assert _pairs(opts) == _COLD_MENU
+    assert opts[0].get("default") is True
+    assert not any(o.get("default") for o in opts[1:])
+
+
+def _dump_stats(mod, keuzes):
+    folder = mod.STATE_DIR
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "reminder_stats.json").write_text(
+        json.dumps({"keuzes": keuzes}, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+
+def test_remind_menu_under_three_records_keeps_seed_order(tmp_path, monkeypatch):
+    mod = _inbox_mod(tmp_path, monkeypatch)
+    now = datetime(2026, 8, 31, 10, 0, tzinfo=_BZ)
+    _dump_stats(
+        mod,
+        [
+            _keuze("over2u", now - timedelta(hours=2)),
+            _keuze("over2u", now - timedelta(hours=1)),
+        ],
+    )
+    opts = mod.build_remind_menu_options(now)
+    assert _pairs(opts) == _COLD_MENU
+
+
+def test_remind_menu_one_eigen_does_not_add_option(tmp_path, monkeypatch):
+    mod = _inbox_mod(tmp_path, monkeypatch)
+    now = datetime(2026, 8, 31, 10, 0, tzinfo=_BZ)
+    _dump_stats(mod, [_keuze("eigen:07", now - timedelta(days=1))])
+    opts = mod.build_remind_menu_options(now)
+    assert "eigen:07" not in [o["value"] for o in opts]
+    assert _pairs(opts)[-1] == ("Eigen tijd…", "eigen")
+
+
+def test_remind_menu_learned_option_after_two_same_eigen(tmp_path, monkeypatch):
+    mod = _inbox_mod(tmp_path, monkeypatch)
+    now = datetime(2026, 8, 31, 10, 0, tzinfo=_BZ)
+    _dump_stats(
+        mod,
+        [
+            _keuze("eigen:07", now - timedelta(days=2)),
+            _keuze("eigen:07", now - timedelta(days=1)),
+        ],
+    )
+    opts = mod.build_remind_menu_options(now)
+    values = [o["value"] for o in opts]
+    assert "eigen:07" in values
+    assert opts[-1]["value"] == "eigen"
+    learned = next(o for o in opts if o["value"] == "eigen:07")
+    assert learned["label"] == "Ochtend 07:00"
+
+
+def test_remind_menu_eigen_label_uses_time_of_day_prefix(tmp_path, monkeypatch):
+    mod = _inbox_mod(tmp_path, monkeypatch)
+    now = datetime(2026, 8, 31, 10, 0, tzinfo=_BZ)
+    _dump_stats(
+        mod,
+        [
+            _keuze("eigen:21:30", now - timedelta(days=2)),
+            _keuze("eigen:21:30", now - timedelta(days=1)),
+            _keuze("eigen:00:15", now - timedelta(days=2)),
+            _keuze("eigen:00:15", now - timedelta(days=1)),
+            _keuze("eigen:15:00", now - timedelta(days=2)),
+            _keuze("eigen:15:00", now - timedelta(hours=1)),
+        ],
+    )
+    by_value = {o["value"]: o["label"] for o in mod.build_remind_menu_options(now)}
+    assert by_value["eigen:21:30"] == "Avond 21:30"
+    assert by_value["eigen:00:15"] == "Nacht 00:15"
+    assert by_value["eigen:15:00"] == "Middag 15:00"
+
+
+def test_remind_menu_stale_pattern_drops_but_eigen_stays(tmp_path, monkeypatch):
+    mod = _inbox_mod(tmp_path, monkeypatch)
+    now = datetime(2026, 8, 31, 10, 0, tzinfo=_BZ)
+    stale = now - timedelta(days=46)
+    fresh = now - timedelta(days=1)
+    _dump_stats(
+        mod,
+        [
+            _keuze("morgen-08", stale),
+            _keuze("over2u", stale),
+            _keuze("vanavond-20", fresh),
+            _keuze("weekma-08", stale),
+            _keuze("eigen:21:30", stale),
+            _keuze("eigen:21:30", stale),
+        ],
+    )
+    opts = mod.build_remind_menu_options(now)
+    values = [o["value"] for o in opts]
+    assert "morgen-08" not in values
+    assert "over2u" not in values
+    assert "weekma-08" not in values
+    assert "eigen:21:30" not in values
+    assert "vanavond-20" in values
+    assert values[-1] == "eigen"
+    # Onderliggende stats blijven bewaard.
+    saved = json.loads((mod.STATE_DIR / "reminder_stats.json").read_text(encoding="utf-8"))
+    assert len(saved["keuzes"]) == 6
+
+
+def test_remind_menu_never_chosen_seeds_stay(tmp_path, monkeypatch):
+    mod = _inbox_mod(tmp_path, monkeypatch)
+    now = datetime(2026, 8, 31, 10, 0, tzinfo=_BZ)
+    _dump_stats(
+        mod,
+        [
+            _keuze("over2u", now - timedelta(days=1)),
+            _keuze("over2u", now - timedelta(hours=2)),
+            _keuze("over2u", now - timedelta(hours=1)),
+        ],
+    )
+    values = [o["value"] for o in mod.build_remind_menu_options(now)]
+    assert "morgen-08" in values
+    assert "vanavond-20" in values
+    assert "weekma-08" in values
+    assert values[-1] == "eigen"
+
+
+def test_remind_menu_frequency_wins_slot_one(tmp_path, monkeypatch):
+    mod = _inbox_mod(tmp_path, monkeypatch)
+    now = datetime(2026, 8, 31, 10, 0, tzinfo=_BZ)
+    _dump_stats(
+        mod,
+        [
+            _keuze("over2u", now - timedelta(days=2)),
+            _keuze("over2u", now - timedelta(days=1)),
+            _keuze("over2u", now - timedelta(hours=3)),
+            _keuze("morgen-08", now - timedelta(hours=1)),
+        ],
+    )
+    opts = mod.build_remind_menu_options(now)
+    assert opts[0]["value"] == "over2u"
+    assert opts[-1]["value"] == "eigen"
+
+
+def test_remind_menu_tie_breaks_on_most_recent_then_alpha(tmp_path, monkeypatch):
+    mod = _inbox_mod(tmp_path, monkeypatch)
+    now = datetime(2026, 8, 31, 10, 0, tzinfo=_BZ)
+    _dump_stats(
+        mod,
+        [
+            _keuze("vanavond-20", now - timedelta(hours=5)),
+            _keuze("over2u", now - timedelta(hours=1)),
+            _keuze("morgen-08", now - timedelta(hours=2)),
+        ],
+    )
+    # Ieder 1× in 30 dagen → tie op count; meest recente (over2u) wint slot 1.
+    opts = mod.build_remind_menu_options(now)
+    assert opts[0]["value"] == "over2u"
+    # Rest: count gelijk, daarna recentheid, daarna alfabetisch.
+    rest = [o["value"] for o in opts[1:-1]]
+    assert "eigen" not in rest
+    assert opts[-1]["value"] == "eigen"
+
+
+def test_remind_menu_corrupt_stats_falls_back_to_seeds(tmp_path, monkeypatch):
+    mod = _inbox_mod(tmp_path, monkeypatch)
+    folder = mod.STATE_DIR
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "reminder_stats.json").write_text("{niet json", encoding="utf-8")
+    now = datetime(2026, 8, 31, 10, 0, tzinfo=_BZ)
+    opts = mod.build_remind_menu_options(now)
+    assert _pairs(opts) == _COLD_MENU
+
+
+def test_remind_menu_old_records_outside_30d_do_not_win_frequency(tmp_path, monkeypatch):
+    mod = _inbox_mod(tmp_path, monkeypatch)
+    now = datetime(2026, 8, 31, 10, 0, tzinfo=_BZ)
+    _dump_stats(
+        mod,
+        [
+            _keuze("morgen-08", now - timedelta(days=31)),
+            _keuze("morgen-08", now - timedelta(days=32)),
+            _keuze("morgen-08", now - timedelta(days=33)),
+            _keuze("over2u", now - timedelta(days=1)),
+            _keuze("over2u", now - timedelta(hours=2)),
+        ],
+    )
+    opts = mod.build_remind_menu_options(now)
+    assert opts[0]["value"] == "over2u"
+    assert opts[-1]["value"] == "eigen"
+
+
+def test_parse_eigen_halfuur_and_clock_and_vrijdag(tmp_path, monkeypatch):
+    mod = _inbox_mod(tmp_path, monkeypatch)
+    now = datetime(2026, 8, 31, 10, 10, tzinfo=_BZ)  # maandag
+    half, fb = mod.parse_eigen_tijd("over een halfuur", now)
+    assert fb is False
+    assert half == now + timedelta(minutes=30)
+
+    clock, fb = mod.parse_eigen_tijd("20:45", now)
+    assert fb is False
+    assert clock.strftime("%Y-%m-%d %H:%M") == "2026-08-31 20:45"
+
+    vr, fb = mod.parse_eigen_tijd("vrijdag 9u", now)
+    assert fb is False
+    assert vr.strftime("%Y-%m-%d %H:%M") == "2026-09-04 09:00"
+
+
+def test_parse_eigen_onzin_falls_back_to_next_morning(tmp_path, monkeypatch):
+    mod = _inbox_mod(tmp_path, monkeypatch)
+    now = datetime(2026, 8, 30, 22, 10, tzinfo=_BZ)
+    due, fb = mod.parse_eigen_tijd("blablabla", now)
+    assert fb is True
+    assert due.strftime("%Y-%m-%d %H:%M") == "2026-08-31 08:00"
+
+
+def test_remind_choice_onzin_mentions_default_in_ack(tmp_path, monkeypatch):
+    mod = _inbox_mod(tmp_path, monkeypatch)
+    payload = parse_action_blocks(CAMERA_TEXT)[0]
+    mod.save_action_state(payload)
+    now = datetime(2026, 8, 30, 22, 10, tzinfo=_BZ)
+    result = mod.handle_remind_choice(
+        "1a053f8ded6c3796",
+        "eigen",
+        now=now,
+        eigen_tekst="asdfgh",
+    )
+    assert "begreep" in result["message_nl"].lower() or "standaard" in result["message_nl"].lower()
+    assert "Morgen 08:00" in result["message_nl"]
+    assert "Zeg stop als het niet moet." in result["message_nl"]
+    stats = json.loads((tmp_path / "inbox-mail" / "reminder_stats.json").read_text())
+    assert stats["keuzes"][-1]["patroon"] == "morgen-08"
+
+
+def test_remind_choice_over2u_and_vanavond_and_weekma(tmp_path, monkeypatch):
+    mod = _inbox_mod(tmp_path, monkeypatch)
+    payload = parse_action_blocks(CAMERA_TEXT)[0]
+    mod.save_action_state(payload)
+    now = datetime(2026, 8, 31, 10, 0, tzinfo=_BZ)  # maandag
+    over = mod.handle_remind_choice("1a053f8ded6c3796", "over2u", now=now)
+    assert over["readback"]["due"].startswith("2026-08-31T12:00:00")
+
+    avond = mod.handle_remind_choice("1a053f8ded6c3796", "vanavond-20", now=now)
+    assert avond["readback"]["due"].startswith("2026-08-31T20:00:00")
+
+    week = mod.handle_remind_choice("1a053f8ded6c3796", "weekma-08", now=now)
+    # volgende ISO-week maandag = 7 sept
+    assert week["readback"]["due"].startswith("2026-09-07T08:00:00")
+
+
+def test_remind_choice_logs_rounded_eigen_pattern(tmp_path, monkeypatch):
+    mod = _inbox_mod(tmp_path, monkeypatch)
+    payload = parse_action_blocks(CAMERA_TEXT)[0]
+    mod.save_action_state(payload)
+    now = datetime(2026, 8, 31, 10, 0, tzinfo=_BZ)
+    result = mod.handle_remind_choice(
+        "1a053f8ded6c3796",
+        "eigen",
+        now=now,
+        eigen_tekst="07:07",
+    )
+    assert result["ok"] is True
+    stats = json.loads((tmp_path / "inbox-mail" / "reminder_stats.json").read_text())
+    assert stats["keuzes"][-1]["patroon"] == "eigen:07"
+
+
+def test_learned_eigen_due_is_next_occurrence(tmp_path, monkeypatch):
+    mod = _inbox_mod(tmp_path, monkeypatch)
+    payload = parse_action_blocks(CAMERA_TEXT)[0]
+    mod.save_action_state(payload)
+    now = datetime(2026, 8, 31, 10, 0, tzinfo=_BZ)
+    result = mod.handle_remind_choice("1a053f8ded6c3796", "eigen:07", now=now)
+    assert result["readback"]["due"].startswith("2026-09-01T07:00:00")
+
+
+def _fake_inbox_interaction(custom_id, *, user_id=11111, values=None, modal_value=None):
+    data = {"custom_id": custom_id}
+    if values is not None:
+        data["values"] = values
+    if modal_value is not None:
+        data["components"] = [
+            {
+                "type": 1,
+                "components": [{"type": 4, "custom_id": "tijd", "value": modal_value}],
+            }
+        ]
+
+    class Resp:
+        def __init__(self):
+            self.done = False
+            self.calls = []
+
+        def is_done(self):
+            return self.done
+
+        async def send_message(self, text, **kwargs):
+            self.done = True
+            self.calls.append(("send_message", text, kwargs))
+
+        async def edit_message(self, **kwargs):
+            self.done = True
+            self.calls.append(("edit_message", kwargs))
+
+        async def send_modal(self, modal):
+            self.done = True
+            self.calls.append(("send_modal", modal))
+
+    interaction = type("I", (), {})()
+    interaction.user = type("U", (), {"id": user_id, "roles": []})()
+    interaction.data = data
+    interaction.response = Resp()
+    interaction.followup = None
+    return interaction
+
+
+def test_dispatch_remind_click_edits_message_with_select(tmp_path, monkeypatch):
+    import asyncio
+
+    from plugins.platforms.discord.adapter import _dispatch_inbox_mail_click
+    from plugins.platforms.discord import inbox_mail as mod
+
+    monkeypatch.setattr(mod, "STATE_DIR", tmp_path / "inbox-mail")
+    mod.save_action_state(parse_action_blocks(CAMERA_TEXT)[0])
+    interaction = _fake_inbox_interaction("inboxmail:1a053f8ded6c3796:herinner")
+    asyncio.run(
+        _dispatch_inbox_mail_click(interaction, "inboxmail:1a053f8ded6c3796:herinner", {"11111"}, set())
+    )
+    kinds = [c[0] for c in interaction.response.calls]
+    assert "edit_message" in kinds
+    assert "send_message" not in kinds
+    assert not (tmp_path / "inbox-mail" / "reminders" / "1a053f8ded6c3796.json").exists()
+    view = interaction.response.calls[0][1].get("view")
+    assert view is not None
+    assert view.timeout is None
+    child_ids = [getattr(ch, "custom_id", "") for ch in view.children]
+    assert "inboxmail:1a053f8ded6c3796:remindmenu" in child_ids
+
+
+def test_dispatch_remind_select_saves_and_acks(tmp_path, monkeypatch):
+    import asyncio
+
+    from plugins.platforms.discord.adapter import _dispatch_inbox_mail_click
+    from plugins.platforms.discord import inbox_mail as mod
+
+    monkeypatch.setattr(mod, "STATE_DIR", tmp_path / "inbox-mail")
+    mod.save_action_state(parse_action_blocks(CAMERA_TEXT)[0])
+    cid = "inboxmail:1a053f8ded6c3796:remindmenu"
+    interaction = _fake_inbox_interaction(cid, values=["morgen-08"])
+    asyncio.run(_dispatch_inbox_mail_click(interaction, cid, {"11111"}, set()))
+    kinds = [c[0] for c in interaction.response.calls]
+    assert kinds == ["send_message"]
+    text = interaction.response.calls[0][1]
+    assert "08:00" in text
+    assert "Zeg stop als het niet moet." in text
+    assert (tmp_path / "inbox-mail" / "reminders" / "1a053f8ded6c3796.json").exists()
+
+
+def test_dispatch_eigen_select_sends_modal(tmp_path, monkeypatch):
+    import asyncio
+
+    from plugins.platforms.discord.adapter import _dispatch_inbox_mail_click
+    from plugins.platforms.discord import inbox_mail as mod
+
+    monkeypatch.setattr(mod, "STATE_DIR", tmp_path / "inbox-mail")
+    mod.save_action_state(parse_action_blocks(CAMERA_TEXT)[0])
+    cid = "inboxmail:1a053f8ded6c3796:remindmenu"
+    interaction = _fake_inbox_interaction(cid, values=["eigen"])
+    asyncio.run(_dispatch_inbox_mail_click(interaction, cid, {"11111"}, set()))
+    assert interaction.response.calls[0][0] == "send_modal"
+    modal = interaction.response.calls[0][1]
+    assert getattr(modal, "custom_id", "") == "inboxmail:1a053f8ded6c3796:eigen"
+
+
+def test_dispatch_eigen_modal_submit_parses_time(tmp_path, monkeypatch):
+    import asyncio
+
+    from plugins.platforms.discord.adapter import _dispatch_inbox_mail_click
+    from plugins.platforms.discord import inbox_mail as mod
+
+    monkeypatch.setattr(mod, "STATE_DIR", tmp_path / "inbox-mail")
+    mod.save_action_state(parse_action_blocks(CAMERA_TEXT)[0])
+    cid = "inboxmail:1a053f8ded6c3796:eigen"
+    interaction = _fake_inbox_interaction(cid, modal_value="20:45")
+    asyncio.run(_dispatch_inbox_mail_click(interaction, cid, {"11111"}, set()))
+    text = interaction.response.calls[0][1]
+    assert "20:45" in text
+    assert "Zeg stop als het niet moet." in text
+    stats = json.loads((tmp_path / "inbox-mail" / "reminder_stats.json").read_text())
+    assert stats["keuzes"][-1]["patroon"] == "eigen:20:45"
+
+
+def test_inbox_mail_view_select_is_own_row_when_requested():
+    from plugins.platforms.discord.adapter import InboxMailView
+
+    payload = parse_action_blocks(CAMERA_TEXT)[0]
+    view = InboxMailView(
+        payload,
+        allowed_user_ids={"11111"},
+        allowed_role_ids=set(),
+        include_remind_menu=True,
+    )
+    assert view.timeout is None
+    selects = [c for c in view.children if getattr(c, "type", None) and int(c.type) == 3]
+    if not selects:
+        selects = [c for c in view.children if c.__class__.__name__ == "Select"]
+    assert len(selects) == 1
+    assert getattr(selects[0], "row", None) == 1

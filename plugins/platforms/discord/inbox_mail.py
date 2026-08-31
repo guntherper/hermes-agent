@@ -271,11 +271,478 @@ def _find_actie(payload: Dict[str, Any], code: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+def next_morning_8(now: datetime) -> datetime:
+    """Volgende 08:00 Europe/Brussels (vandaag als het nog geen 8u is)."""
+    eight = now.replace(hour=8, minute=0, second=0, microsecond=0)
+    if now < eight:
+        return eight
+    return eight + timedelta(days=1)
+
+
+REMIND_MENU_CODE = "remindmenu"
+EIGEN_VALUE = "eigen"
+EIGEN_LABEL = "Eigen tijd…"
+REMIND_MENU_PLACEHOLDER = "Herinner wanneer?"
+STATS_FILENAME = "reminder_stats.json"
+MIN_RECORDS_FOR_LEARNED_ORDER = 3
+LEARNED_MIN_COUNT = 2
+STALE_DAYS = 45
+FREQ_WINDOW_DAYS = 30
+MAX_SELECT_OPTIONS = 25
+
+SEED_OPTIONS: List[Dict[str, Any]] = [
+    {"label": "Morgen 08:00 (default)", "value": "morgen-08"},
+    {"label": "Over 2 uur", "value": "over2u"},
+    {"label": "Vanavond 20:00", "value": "vanavond-20"},
+    {"label": "Volgende week maandag 08:00", "value": "weekma-08"},
+]
+SEED_VALUES = {s["value"] for s in SEED_OPTIONS}
+
+
+def _stats_path() -> Path:
+    return STATE_DIR / STATS_FILENAME
+
+
+def load_reminder_stats() -> Dict[str, Any]:
+    path = _stats_path()
+    if not path.exists():
+        return {"keuzes": []}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {"keuzes": []}
+    if not isinstance(data, dict):
+        return {"keuzes": []}
+    keuzes = data.get("keuzes")
+    if not isinstance(keuzes, list):
+        return {"keuzes": []}
+    clean: List[Dict[str, Any]] = []
+    for item in keuzes:
+        if isinstance(item, dict) and item.get("patroon"):
+            clean.append(item)
+    return {"keuzes": clean}
+
+
+def _parse_stats_at(raw: Any, now: datetime) -> Optional[datetime]:
+    text = str(raw or "")
+    if not text:
+        return None
+    try:
+        stamp = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if stamp.tzinfo is None:
+        tz = now.tzinfo or _BRUSSELS
+        stamp = stamp.replace(tzinfo=tz)
+    return stamp
+
+
+def _keuze_stamp(item: Dict[str, Any], now: datetime) -> Optional[datetime]:
+    return _parse_stats_at(item.get("at"), now)
+
+
+def append_reminder_choice(patroon: str, now: datetime) -> None:
+    code = str(patroon or "").strip()
+    if not code:
+        return
+    stats = load_reminder_stats()
+    stats["keuzes"].append({"patroon": code, "at": now.isoformat()})
+    path = _stats_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(stats, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def _round_minutes_to_quarter(minute: int) -> Tuple[int, int]:
+    """Geeft (uur-delta, afgeronde minuut 00/15/30/45)."""
+    quarter, rem = divmod(int(minute), 15)
+    if rem >= 8:
+        quarter += 1
+    if quarter >= 4:
+        return 1, 0
+    return 0, quarter * 15
+
+
+def _parse_eigen_pattern(patroon: str) -> Optional[Tuple[Optional[int], int, int]]:
+    """eigen:<HH>, eigen:<HH>:<MM> of eigen:<DD>-<HH>:<MM> → (dag|None, uur, min)."""
+    raw = str(patroon or "")
+    if not raw.startswith("eigen:"):
+        return None
+    rest = raw[len("eigen:") :]
+    day_match = re.fullmatch(r"(\d{2})-(\d{2}):(\d{2})", rest)
+    if day_match:
+        day, hour, minute = (
+            int(day_match.group(1)),
+            int(day_match.group(2)),
+            int(day_match.group(3)),
+        )
+        if not (1 <= day <= 31 and 0 <= hour <= 23 and 0 <= minute <= 59):
+            return None
+        return day, hour, minute
+    hm = re.fullmatch(r"(\d{2}):(\d{2})", rest)
+    if hm:
+        hour, minute = int(hm.group(1)), int(hm.group(2))
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            return None
+        return None, hour, minute
+    hour_only = re.fullmatch(r"(\d{2})", rest)
+    if hour_only:
+        hour = int(hour_only.group(1))
+        if not 0 <= hour <= 23:
+            return None
+        return None, hour, 0
+    return None
+
+
+def _eigen_menu_label(hour: int, minute: int) -> str:
+    clock = f"{hour:02d}:{minute:02d}"
+    if 5 <= hour <= 11:
+        prefix = "Ochtend"
+    elif 12 <= hour <= 17:
+        prefix = "Middag"
+    elif 18 <= hour <= 23:
+        prefix = "Avond"
+    else:
+        prefix = "Nacht"
+    return f"{prefix} {clock}"
+
+
+def _label_for_pattern(patroon: str) -> str:
+    for seed in SEED_OPTIONS:
+        if seed["value"] == patroon:
+            return str(seed["label"])
+    parsed = _parse_eigen_pattern(patroon)
+    if parsed:
+        _day, hour, minute = parsed
+        return _eigen_menu_label(hour, minute)
+    return patroon
+
+
+def build_remind_menu_options(
+    now: datetime,
+    stats: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """Koud: exact de 5 seeds. Warm: data-gedreven, Eigen tijd altijd laatst."""
+    data = stats if isinstance(stats, dict) else load_reminder_stats()
+    keuzes = [k for k in (data.get("keuzes") or []) if isinstance(k, dict) and k.get("patroon")]
+
+    last_at: Dict[str, datetime] = {}
+    total_count: Dict[str, int] = {}
+    window_count: Dict[str, int] = {}
+    window_start = now - timedelta(days=FREQ_WINDOW_DAYS)
+    stale_before = now - timedelta(days=STALE_DAYS)
+
+    for item in keuzes:
+        patroon = str(item.get("patroon") or "")
+        if not patroon or patroon == EIGEN_VALUE:
+            continue
+        stamp = _keuze_stamp(item, now)
+        total_count[patroon] = total_count.get(patroon, 0) + 1
+        if stamp is not None:
+            prev = last_at.get(patroon)
+            if prev is None or stamp > prev:
+                last_at[patroon] = stamp
+            if stamp >= window_start:
+                window_count[patroon] = window_count.get(patroon, 0) + 1
+
+    def _is_stale(patroon: str) -> bool:
+        latest = last_at.get(patroon)
+        if latest is None:
+            return False
+        return latest <= stale_before
+
+    candidates: List[str] = []
+    for seed in SEED_OPTIONS:
+        value = str(seed["value"])
+        if not _is_stale(value):
+            candidates.append(value)
+    for patroon, count in total_count.items():
+        if patroon in SEED_VALUES or patroon == EIGEN_VALUE:
+            continue
+        if count < LEARNED_MIN_COUNT:
+            continue
+        if _is_stale(patroon):
+            continue
+        if _parse_eigen_pattern(patroon) is None:
+            # Ongeldig/onbekend patroon (bv. eigen:25) hoort niet in het menu.
+            continue
+        if patroon not in candidates:
+            candidates.append(patroon)
+
+    use_seed_order = len(keuzes) < MIN_RECORDS_FOR_LEARNED_ORDER
+    if use_seed_order:
+        ordered = list(candidates)
+    else:
+        def _sort_key(patroon: str) -> Tuple[int, float, str]:
+            latest = last_at.get(patroon)
+            recent_ts = latest.timestamp() if latest is not None else float("-inf")
+            return (-window_count.get(patroon, 0), -recent_ts, patroon)
+
+        ordered = sorted(candidates, key=_sort_key)
+
+    max_content = MAX_SELECT_OPTIONS - 1
+    ordered = ordered[:max_content]
+
+    opts: List[Dict[str, Any]] = []
+    for idx, patroon in enumerate(ordered):
+        item: Dict[str, Any] = {"label": _label_for_pattern(patroon), "value": patroon}
+        if idx == 0:
+            item["default"] = True
+        opts.append(item)
+    opts.append({"label": EIGEN_LABEL, "value": EIGEN_VALUE})
+    return opts
+
+
+_WEEKDAYS = {
+    "maandag": 0,
+    "ma": 0,
+    "dinsdag": 1,
+    "di": 1,
+    "woensdag": 2,
+    "woe": 2,
+    "wo": 2,
+    "donderdag": 3,
+    "do": 3,
+    "vrijdag": 4,
+    "vr": 4,
+    "zaterdag": 5,
+    "zat": 5,
+    "za": 5,
+    "zondag": 6,
+    "zo": 6,
+}
+
+
+def remind_menu_custom_id(gmail_id: str) -> str:
+    return custom_id_for(gmail_id, REMIND_MENU_CODE)
+
+
+def build_remind_menu_row(gmail_id: str, now: datetime) -> Dict[str, Any]:
+    options: List[Dict[str, Any]] = []
+    for spec in build_remind_menu_options(now):
+        opt: Dict[str, Any] = {"label": spec["label"], "value": spec["value"]}
+        if spec.get("default"):
+            opt["default"] = True
+        options.append(opt)
+    return {
+        "type": 1,
+        "components": [
+            {
+                "type": 3,
+                "custom_id": remind_menu_custom_id(gmail_id),
+                "placeholder": REMIND_MENU_PLACEHOLDER,
+                "min_values": 1,
+                "max_values": 1,
+                "options": options,
+            }
+        ],
+    }
+
+
+def _parse_clock_fragment(chunk: str) -> Optional[Tuple[int, int]]:
+    text = str(chunk or "").strip().lower()
+    if not text:
+        return None
+    match = re.fullmatch(r"(\d{1,2})[:.](\d{2})", text)
+    if match:
+        hour, minute = int(match.group(1)), int(match.group(2))
+        if 0 <= hour <= 23 and 0 <= minute <= 59:
+            return hour, minute
+        return None
+    match = re.fullmatch(r"(\d{1,2})u(\d{2})?", text)
+    if match:
+        hour = int(match.group(1))
+        minute = int(match.group(2) or 0)
+        if 0 <= hour <= 23 and 0 <= minute <= 59:
+            return hour, minute
+    return None
+
+
+def _text_has_weekday(text: str) -> bool:
+    parts = str(text or "").strip().lower().split(None, 1)
+    return bool(parts) and parts[0] in _WEEKDAYS
+
+
+def parse_eigen_tijd(text: str, now: datetime) -> Tuple[datetime, bool]:
+    """Parse NL-tijd. Onzin → (next_morning_8, True)."""
+    raw = " ".join(str(text or "").strip().lower().split())
+    if not raw:
+        return next_morning_8(now), True
+
+    if re.fullmatch(r"over\s+(een\s+)?half\s*u(?:ur)?", raw):
+        return now + timedelta(minutes=30), False
+
+    rel = re.fullmatch(r"over\s+(\d+)\s*(min(?:uten)?|u(?:ur|ren)?|h)", raw)
+    if rel:
+        amount = int(rel.group(1))
+        unit = rel.group(2)
+        if unit.startswith("min"):
+            return now + timedelta(minutes=amount), False
+        return now + timedelta(hours=amount), False
+
+    parts = raw.split(None, 1)
+    weekday = _WEEKDAYS.get(parts[0])
+    if weekday is not None:
+        clock_part = parts[1] if len(parts) > 1 else "8u"
+        parsed_clock = _parse_clock_fragment(clock_part)
+        if parsed_clock is None:
+            parsed_clock = (8, 0)
+        hour, minute = parsed_clock
+        days_ahead = (weekday - now.weekday()) % 7
+        candidate = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if days_ahead == 0 and candidate <= now:
+            days_ahead = 7
+        if days_ahead:
+            candidate = (now + timedelta(days=days_ahead)).replace(
+                hour=hour, minute=minute, second=0, microsecond=0
+            )
+        return candidate, False
+
+    clock = _parse_clock_fragment(raw)
+    if clock:
+        hour, minute = clock
+        candidate = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if candidate <= now:
+            candidate += timedelta(days=1)
+        return candidate, False
+
+    if re.fullmatch(r"\d+\s*[mhd]", raw) or raw in {"later", "ochtend", "morgen", "ochtend8"}:
+        return _parse_when(raw, now), False
+
+    return next_morning_8(now), True
+
+
+def pattern_for_eigen_due(due: datetime, *, with_day: bool = False) -> str:
+    extra_hours, rounded_min = _round_minutes_to_quarter(due.minute)
+    rounded = due.replace(minute=0, second=0, microsecond=0) + timedelta(
+        hours=extra_hours, minutes=rounded_min
+    )
+    hh = f"{rounded.hour:02d}"
+    mm = f"{rounded.minute:02d}"
+    if with_day:
+        return f"eigen:{rounded.day:02d}-{hh}:{mm}"
+    if rounded.minute == 0:
+        return f"eigen:{hh}"
+    return f"eigen:{hh}:{mm}"
+
+
+def _due_for_monthday(now: datetime, day: int, hour: int, minute: int) -> datetime:
+    tz = now.tzinfo or _BRUSSELS
+
+    def build(year: int, month: int) -> Optional[datetime]:
+        try:
+            return datetime(year, month, day, hour, minute, 0, tzinfo=tz)
+        except ValueError:
+            return None
+
+    candidate = build(now.year, now.month)
+    if candidate is not None and candidate > now:
+        return candidate
+    for step in range(1, 14):
+        month = now.month + step
+        year = now.year + (month - 1) // 12
+        month = (month - 1) % 12 + 1
+        candidate = build(year, month)
+        if candidate is not None and candidate > now:
+            return candidate
+    return next_morning_8(now)
+
+
+def due_for_pattern(
+    patroon: str,
+    now: datetime,
+    *,
+    eigen_tekst: Optional[str] = None,
+) -> Tuple[datetime, bool, str]:
+    """Geeft (due, gebruikte-fallback, te-loggen patroon)."""
+    code = str(patroon or "").strip()
+    if code == "morgen-08":
+        return next_morning_8(now), False, code
+    if code == "over2u":
+        return now + timedelta(hours=2), False, code
+    if code == "vanavond-20":
+        twenty = now.replace(hour=20, minute=0, second=0, microsecond=0)
+        if now < twenty:
+            return twenty, False, code
+        return twenty + timedelta(days=1), False, code
+    if code == "weekma-08":
+        this_monday = now.date() - timedelta(days=now.weekday())
+        next_monday = this_monday + timedelta(days=7)
+        due = datetime(
+            next_monday.year,
+            next_monday.month,
+            next_monday.day,
+            8,
+            0,
+            0,
+            tzinfo=now.tzinfo or _BRUSSELS,
+        )
+        return due, False, code
+
+    parsed = _parse_eigen_pattern(code)
+    if parsed:
+        day, hour, minute = parsed
+        if day is None:
+            candidate = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            if candidate <= now:
+                candidate += timedelta(days=1)
+            return candidate, False, code
+        return _due_for_monthday(now, day, hour, minute), False, code
+
+    if code == EIGEN_VALUE or eigen_tekst is not None:
+        due, fallback = parse_eigen_tijd(eigen_tekst or "", now)
+        if fallback:
+            return due, True, "morgen-08"
+        return due, False, pattern_for_eigen_due(due, with_day=_text_has_weekday(eigen_tekst or ""))
+
+    return next_morning_8(now), True, "morgen-08"
+
+
+def handle_remind_choice(
+    gmail_id: str,
+    patroon: str,
+    *,
+    now: Optional[datetime] = None,
+    eigen_tekst: Optional[str] = None,
+) -> Dict[str, Any]:
+    gid = str(gmail_id or "").strip()
+    stamp = now or datetime.now(_BRUSSELS)
+    payload = load_action_state(gid)
+    if not payload:
+        return {
+            "ok": False,
+            "mutated": False,
+            "message_nl": "Die mail ken ik niet meer. Typ in #inbox wat je wilt.",
+            "readback": None,
+        }
+    due, fallback, log_patroon = due_for_pattern(patroon, stamp, eigen_tekst=eigen_tekst)
+    onderwerp = str(payload.get("onderwerp") or "die mail")
+    van = str(payload.get("van") or "")
+    label = str(payload.get("onderwerp") or "Herinner later")
+    _save_reminder(gid, due, label, onderwerp=onderwerp, van=van)
+    try:
+        append_reminder_choice(log_patroon, stamp)
+    except Exception:
+        pass
+    ack = format_reminder_ack(due, stamp, onderwerp)
+    if fallback:
+        ack = f"Ik begreep de tijd niet, dus {ack}"
+    return {
+        "ok": True,
+        "mutated": False,
+        "message_nl": ack,
+        "readback": {"due": due.isoformat()},
+    }
+
+
 def _parse_when(when: str, now: datetime) -> datetime:
-    text = (when or "4h").strip().lower()
+    text = (when or "ochtend").strip().lower()
+    if text in {"", "later", "ochtend", "morgen", "ochtend8"}:
+        return next_morning_8(now)
     match = re.fullmatch(r"(\d+)\s*([mhd])", text)
     if not match:
-        return now + timedelta(hours=4)
+        return next_morning_8(now)
     amount = int(match.group(1))
     unit = match.group(2)
     if unit == "m":
@@ -285,19 +752,95 @@ def _parse_when(when: str, now: datetime) -> datetime:
     return now + timedelta(days=amount)
 
 
-def _save_reminder(gmail_id: str, due: datetime, label: str) -> Path:
-    folder = STATE_DIR / "reminders"
+def format_reminder_ack(due: datetime, now: datetime, onderwerp: str) -> str:
+    onderwerp = " ".join(str(onderwerp or "die mail").split()) or "die mail"
+    day = due.date()
+    today = now.date()
+    if day == today:
+        when = f"Vandaag {due.strftime('%H:%M')}"
+    elif day == today + timedelta(days=1):
+        when = f"Morgen {due.strftime('%H:%M')}"
+    else:
+        when = f"Op {due.strftime('%d/%m')} om {due.strftime('%H:%M')}"
+    return f"{when} in dit kanaal: {onderwerp}. Zeg stop als het niet moet."
+
+
+def _reminders_dir() -> Path:
+    return STATE_DIR / "reminders"
+
+
+def _save_reminder(
+    gmail_id: str,
+    due: datetime,
+    label: str,
+    *,
+    onderwerp: str = "",
+    van: str = "",
+) -> Path:
+    folder = _reminders_dir()
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"{gmail_id}.json"
     payload = {
         "gmail_id": gmail_id,
         "due": due.isoformat(),
         "label": label,
+        "onderwerp": onderwerp,
+        "van": van,
     }
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     tmp.replace(path)
     return path
+
+
+def list_due_reminders(now: datetime) -> List[Dict[str, Any]]:
+    folder = _reminders_dir()
+    if not folder.exists():
+        return []
+    due_list: List[Dict[str, Any]] = []
+    for path in sorted(folder.glob("*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(data, dict) or not data.get("gmail_id"):
+            continue
+        raw_due = str(data.get("due") or "")
+        try:
+            due = datetime.fromisoformat(raw_due)
+        except ValueError:
+            continue
+        if due.tzinfo is None:
+            due = due.replace(tzinfo=_BRUSSELS)
+        if now.tzinfo is None:
+            stamp = now.replace(tzinfo=_BRUSSELS)
+        else:
+            stamp = now
+        if due <= stamp:
+            data = dict(data)
+            data["_path"] = str(path)
+            due_list.append(data)
+    return due_list
+
+
+def mark_reminder_fired(gmail_id: str) -> None:
+    path = _reminders_dir() / f"{gmail_id}.json"
+    if path.exists():
+        path.unlink()
+
+
+def format_reminder_fire(reminder: Dict[str, Any], action: Optional[Dict[str, Any]]) -> str:
+    onderwerp = str(
+        (action or {}).get("onderwerp")
+        or reminder.get("onderwerp")
+        or "openstaande mail"
+    )
+    van = str((action or {}).get("van") or reminder.get("van") or "")
+    lines = ["Herinnering mail", "", f"Onderwerp: {onderwerp}"]
+    if van:
+        lines.append(f"Van: {van}")
+    lines.append("Dit stond nog open. Knoppen staan er weer onder — of typ wat je wilt.")
+    return "\n".join(lines)
 
 
 def handle_click(
@@ -373,14 +916,16 @@ def handle_click(
         }
 
     if kind == "remind":
-        when = str((actie or {}).get("when") or "4h")
-        due = _parse_when(when, stamp)
-        _save_reminder(gmail_id, due, label)
+        components = build_components_payload(payload)
+        components.append(build_remind_menu_row(gmail_id, stamp))
         return {
             "ok": True,
             "mutated": False,
-            "message_nl": "Ok, ik herinner je later.",
-            "readback": {"due": due.isoformat()},
+            "show_remind_menu": True,
+            "message_nl": "Kies wanneer je herinnerd wilt worden.",
+            "components": components,
+            "payload": payload,
+            "readback": None,
         }
 
     return {

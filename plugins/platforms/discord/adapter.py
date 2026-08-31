@@ -9355,7 +9355,7 @@ def _define_discord_view_classes() -> None:
     lazy install sets DISCORD_AVAILABLE=True but leaves the classes
     undefined, causing NameError on the first button interaction.
     """
-    global ExecApprovalView, SlashConfirmView, UpdatePromptView, ModelPickerView, ClarifyChoiceView, ChoicePickerView, InboxMailView
+    global ExecApprovalView, SlashConfirmView, UpdatePromptView, ModelPickerView, ClarifyChoiceView, ChoicePickerView, InboxMailView, InboxMailEigenTijdModal
 
     class ExecApprovalView(discord.ui.View):
         """
@@ -10433,12 +10433,21 @@ def _define_discord_view_classes() -> None:
             payload,
             allowed_user_ids: set,
             allowed_role_ids: Optional[set] = None,
+            include_remind_menu: bool = False,
         ):
             super().__init__(timeout=None)
             self.payload = payload or {}
             self.allowed_user_ids = allowed_user_ids
             self.allowed_role_ids = allowed_role_ids or set()
-            from plugins.platforms.discord.inbox_mail import build_button_specs
+            from datetime import datetime as _dt
+            from zoneinfo import ZoneInfo
+
+            from plugins.platforms.discord.inbox_mail import (
+                REMIND_MENU_PLACEHOLDER,
+                build_button_specs,
+                build_remind_menu_options,
+                remind_menu_custom_id,
+            )
 
             style_map = {
                 1: discord.ButtonStyle.primary,
@@ -10455,6 +10464,31 @@ def _define_discord_view_classes() -> None:
                 )
                 button.callback = self._make_callback(spec["custom_id"])
                 self.add_item(button)
+            if include_remind_menu:
+                gmail_id = str(self.payload.get("gmail_id") or "")
+                select_options = []
+                for opt in build_remind_menu_options(_dt.now(ZoneInfo("Europe/Brussels"))):
+                    select_options.append(
+                        discord.SelectOption(
+                            label=_truncate_discord_component_text(
+                                str(opt.get("label") or ""),
+                                _DISCORD_SELECT_FIELD_LIMIT,
+                            ),
+                            value=_truncate_discord_component_text(
+                                str(opt.get("value") or ""),
+                                _DISCORD_SELECT_FIELD_LIMIT,
+                            ),
+                            default=bool(opt.get("default")),
+                        )
+                    )
+                select = discord.ui.Select(
+                    placeholder=REMIND_MENU_PLACEHOLDER,
+                    options=select_options[:_DISCORD_SELECT_MAX_OPTIONS],
+                    custom_id=remind_menu_custom_id(gmail_id),
+                    row=1,
+                )
+                select.callback = self._make_callback(remind_menu_custom_id(gmail_id))
+                self.add_item(select)
 
         def _check_auth(self, interaction: "discord.Interaction") -> bool:
             return _component_check_auth(
@@ -10470,6 +10504,28 @@ def _define_discord_view_classes() -> None:
                     self.allowed_role_ids,
                 )
             return _callback
+
+    _modal_cls = getattr(discord.ui, "Modal", None)
+    _text_input_cls = getattr(discord.ui, "TextInput", None)
+    if _modal_cls is not None and _text_input_cls is not None:
+        class InboxMailEigenTijdModal(_modal_cls, title="Eigen tijd"):
+            """Invoerveld voor een vrije herinneringstijd. custom_id start met inboxmail:."""
+
+            tijd = _text_input_cls(
+                label="Wanneer?",
+                placeholder="over een halfuur, vrijdag 9u, 20:45",
+                custom_id="tijd",
+                required=True,
+                max_length=80,
+            )
+
+            def __init__(self, gmail_id: str):
+                from plugins.platforms.discord.inbox_mail import EIGEN_VALUE, custom_id_for
+
+                super().__init__(custom_id=custom_id_for(gmail_id, EIGEN_VALUE), timeout=300)
+    else:  # pragma: no cover
+        InboxMailEigenTijdModal = None  # type: ignore
+
 
 if DISCORD_AVAILABLE:
     _define_discord_view_classes()
@@ -10519,13 +10575,91 @@ def _inbox_mail_custom_id(interaction) -> str:
     return str(getattr(interaction, "custom_id", "") or "")
 
 
+def _inbox_mail_select_values(data) -> list:
+    if isinstance(data, dict):
+        vals = data.get("values") or []
+        return [str(v) for v in vals]
+    vals = getattr(data, "values", None) if data is not None else None
+    if vals:
+        return [str(v) for v in vals]
+    return []
+
+
+def _inbox_mail_modal_text(data, field: str = "tijd") -> str:
+    rows = []
+    if isinstance(data, dict):
+        rows = data.get("components") or []
+    elif data is not None:
+        rows = getattr(data, "components", None) or []
+    for row in rows:
+        comps = row.get("components") if isinstance(row, dict) else getattr(row, "components", None)
+        if not comps:
+            cid = row.get("custom_id") if isinstance(row, dict) else getattr(row, "custom_id", None)
+            if str(cid or "") == field:
+                value = row.get("value") if isinstance(row, dict) else getattr(row, "value", "")
+                return str(value or "")
+            continue
+        for comp in comps:
+            cid = comp.get("custom_id") if isinstance(comp, dict) else getattr(comp, "custom_id", None)
+            if str(cid or "") == field:
+                value = comp.get("value") if isinstance(comp, dict) else getattr(comp, "value", "")
+                return str(value or "")
+    return ""
+
+
+async def _edit_inbox_mail_with_remind_menu(
+    interaction,
+    result,
+    allowed_user_ids: set,
+    allowed_role_ids: Optional[set],
+) -> None:
+    response = getattr(interaction, "response", None)
+    payload = (result or {}).get("payload") or {}
+    view = None
+    try:
+        view = InboxMailView(
+            payload,
+            allowed_user_ids=allowed_user_ids,
+            allowed_role_ids=allowed_role_ids or set(),
+            include_remind_menu=True,
+        )
+    except Exception:
+        logger.exception("inbox-mail remind-menu view bouwen mislukt")
+    if response is not None and view is not None:
+        try:
+            await response.edit_message(view=view)
+            return
+        except Exception:
+            logger.debug("inbox-mail remind-menu edit mislukt", exc_info=True)
+    text = str((result or {}).get("message_nl") or "Kies wanneer je herinnerd wilt worden.")
+    if response is None:
+        return
+    try:
+        await response.send_message(text, ephemeral=True)
+    except Exception:
+        logger.exception("inbox-mail remind-menu antwoord mislukt")
+
+
+async def _send_inbox_mail_eigen_modal(interaction, gmail_id: str) -> bool:
+    response = getattr(interaction, "response", None)
+    if response is None or InboxMailEigenTijdModal is None:
+        return False
+    try:
+        modal = InboxMailEigenTijdModal(gmail_id)
+        await response.send_modal(modal)
+        return True
+    except Exception:
+        logger.exception("inbox-mail eigen-tijd modal mislukt")
+        return False
+
+
 async def _dispatch_inbox_mail_click(
     interaction,
     custom_id: str,
     allowed_user_ids: set,
     allowed_role_ids: Optional[set] = None,
 ) -> bool:
-    """Handle an inboxmail: button. Returns True if this interaction was ours."""
+    """Handle an inboxmail: button/select/modal. Returns True if this interaction was ours."""
     if not str(custom_id or "").startswith("inboxmail:"):
         return False
     response = getattr(interaction, "response", None)
@@ -10540,9 +10674,38 @@ async def _dispatch_inbox_mail_click(
                 logger.debug("inbox-mail auth-weiger kon niet bevestigd worden", exc_info=True)
         return True
     try:
-        from plugins.platforms.discord.inbox_mail import handle_click
+        from plugins.platforms.discord.inbox_mail import (
+            EIGEN_VALUE,
+            REMIND_MENU_CODE,
+            handle_click,
+            handle_remind_choice,
+            parse_custom_id,
+        )
 
-        result = await asyncio.to_thread(handle_click, custom_id)
+        parsed = parse_custom_id(custom_id)
+        gmail_id, code = parsed if parsed else ("", "")
+        data = getattr(interaction, "data", None)
+        values = _inbox_mail_select_values(data)
+        modal_text = _inbox_mail_modal_text(data)
+
+        if code == REMIND_MENU_CODE:
+            keuze = values[0] if values else ""
+            if keuze == EIGEN_VALUE:
+                await _send_inbox_mail_eigen_modal(interaction, gmail_id)
+                return True
+            result = await asyncio.to_thread(handle_remind_choice, gmail_id, keuze)
+        elif code == EIGEN_VALUE:
+            result = await asyncio.to_thread(
+                handle_remind_choice, gmail_id, EIGEN_VALUE, eigen_tekst=modal_text
+            )
+        else:
+            result = await asyncio.to_thread(handle_click, custom_id)
+
+        if (result or {}).get("show_remind_menu"):
+            await _edit_inbox_mail_with_remind_menu(
+                interaction, result, allowed_user_ids, allowed_role_ids
+            )
+            return True
         text = str((result or {}).get("message_nl") or "Ok.")
     except Exception:
         logger.exception("inbox-mail klik mislukt (%s)", custom_id)

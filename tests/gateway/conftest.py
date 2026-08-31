@@ -232,12 +232,14 @@ def _ensure_discord_mock() -> None:
             self.children.clear()
 
     class _FakeSelect:
-        def __init__(self, *, placeholder=None, options=None, custom_id=None, **_):
+        def __init__(self, *, placeholder=None, options=None, custom_id=None, row=None, **_):
             self.placeholder = placeholder
             self.options = options or []
             self.custom_id = custom_id
             self.callback = None
             self.disabled = False
+            self.row = row
+            self.type = 3
 
     class _FakeButton:
         def __init__(self, *, label=None, style=None, custom_id=None, emoji=None,
@@ -251,13 +253,40 @@ def _ensure_discord_mock() -> None:
             self.row = row
             self.sku_id = sku_id
             self.callback = None
+            self.type = 2
 
     class _FakeSelectOption:
-        def __init__(self, *, label=None, value=None, description=None, **_):
+        def __init__(self, *, label=None, value=None, description=None, default=False, **_):
             self.label = label
             self.value = value
             self.description = description
+            self.default = default
     discord_mod.SelectOption = _FakeSelectOption
+
+    class _FakeModal:
+        def __init_subclass__(cls, title=None, **kwargs):
+            super().__init_subclass__(**kwargs)
+            if title is not None:
+                cls.title = title
+
+        def __init__(self, *, title=None, custom_id=None, timeout=None, **_):
+            if title is not None:
+                self.title = title
+            self.custom_id = custom_id
+            self.timeout = timeout
+            self.children = []
+
+        def add_item(self, item):
+            self.children.append(item)
+
+    class _FakeTextInput:
+        def __init__(self, *, label=None, placeholder=None, custom_id=None,
+                     required=True, max_length=None, **_):
+            self.label = label
+            self.placeholder = placeholder
+            self.custom_id = custom_id
+            self.required = required
+            self.max_length = max_length
 
     # AudioSource: real class so VoiceMixer(discord.AudioSource) can subclass
     # it cleanly in tests.  MagicMock auto-attributes would make is_opus()
@@ -275,6 +304,8 @@ def _ensure_discord_mock() -> None:
         View=_FakeView,
         Select=_FakeSelect,
         Button=_FakeButton,
+        Modal=_FakeModal,
+        TextInput=_FakeTextInput,
         button=lambda *a, **k: (lambda fn: fn),
     )
     discord_mod.ButtonStyle = SimpleNamespace(
