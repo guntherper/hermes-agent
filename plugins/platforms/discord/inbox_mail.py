@@ -9,6 +9,7 @@ en voert een klik uit. Geen gesloten catalogus van knopnamen.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import subprocess
@@ -28,6 +29,8 @@ BLOCK_RE = re.compile(
 )
 GMAIL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 CODE_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+
+logger = logging.getLogger(__name__)
 
 _BRUSSELS = timezone(timedelta(hours=2))  # fallback; prefer zoneinfo below
 try:
@@ -187,9 +190,12 @@ def _actions_dir() -> Path:
     return STATE_DIR / "actions"
 
 
+def _safe_filename(gmail_id: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]", "_", gmail_id)
+
+
 def _action_path(gmail_id: str) -> Path:
-    safe = re.sub(r"[^A-Za-z0-9_-]", "_", gmail_id)
-    return _actions_dir() / f"{safe}.json"
+    return _actions_dir() / f"{_safe_filename(gmail_id)}.json"
 
 
 def save_action_state(payload: Dict[str, Any]) -> Path:
@@ -414,8 +420,11 @@ def _label_for_pattern(patroon: str) -> str:
             return str(seed["label"])
     parsed = _parse_eigen_pattern(patroon)
     if parsed:
-        _day, hour, minute = parsed
-        return _eigen_menu_label(hour, minute)
+        day, hour, minute = parsed
+        label = _eigen_menu_label(hour, minute)
+        if day is not None:
+            label = f"{label} ({day}e)"
+        return label[:100]
     return patroon
 
 
@@ -724,7 +733,7 @@ def handle_remind_choice(
     try:
         append_reminder_choice(log_patroon, stamp)
     except Exception:
-        pass
+        logger.exception("inbox-mail reminder-stats schrijven mislukt")
     ack = format_reminder_ack(due, stamp, onderwerp)
     if fallback:
         ack = f"Ik begreep de tijd niet, dus {ack}"
@@ -769,6 +778,10 @@ def _reminders_dir() -> Path:
     return STATE_DIR / "reminders"
 
 
+def _reminder_path(gmail_id: str) -> Path:
+    return _reminders_dir() / f"{_safe_filename(gmail_id)}.json"
+
+
 def _save_reminder(
     gmail_id: str,
     due: datetime,
@@ -779,7 +792,7 @@ def _save_reminder(
 ) -> Path:
     folder = _reminders_dir()
     folder.mkdir(parents=True, exist_ok=True)
-    path = folder / f"{gmail_id}.json"
+    path = _reminder_path(gmail_id)
     payload = {
         "gmail_id": gmail_id,
         "due": due.isoformat(),
@@ -824,7 +837,7 @@ def list_due_reminders(now: datetime) -> List[Dict[str, Any]]:
 
 
 def mark_reminder_fired(gmail_id: str) -> None:
-    path = _reminders_dir() / f"{gmail_id}.json"
+    path = _reminder_path(gmail_id)
     if path.exists():
         path.unlink()
 

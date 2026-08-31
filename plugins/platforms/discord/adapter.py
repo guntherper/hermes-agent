@@ -10691,7 +10691,14 @@ async def _dispatch_inbox_mail_click(
         if code == REMIND_MENU_CODE:
             keuze = values[0] if values else ""
             if keuze == EIGEN_VALUE:
-                await _send_inbox_mail_eigen_modal(interaction, gmail_id)
+                if await _send_inbox_mail_eigen_modal(interaction, gmail_id):
+                    return True
+                text = "Dat is mislukt. Typ in #inbox wat je wilt."
+                if response is not None:
+                    try:
+                        await response.send_message(text, ephemeral=True)
+                    except Exception:
+                        logger.exception("inbox-mail eigen-tijd fallback-ack mislukt")
                 return True
             result = await asyncio.to_thread(handle_remind_choice, gmail_id, keuze)
         elif code == EIGEN_VALUE:

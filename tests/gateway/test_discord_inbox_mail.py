@@ -954,3 +954,97 @@ def test_inbox_mail_view_select_is_own_row_when_requested():
         selects = [c for c in view.children if c.__class__.__name__ == "Select"]
     assert len(selects) == 1
     assert getattr(selects[0], "row", None) == 1
+
+
+def test_dispatch_eigen_select_modal_fail_sends_ephemeral_error(tmp_path, monkeypatch):
+    import asyncio
+
+    from plugins.platforms.discord.adapter import _dispatch_inbox_mail_click
+    from plugins.platforms.discord import inbox_mail as mod
+
+    monkeypatch.setattr(mod, "STATE_DIR", tmp_path / "inbox-mail")
+    mod.save_action_state(parse_action_blocks(CAMERA_TEXT)[0])
+
+    async def _fail_modal(interaction, gmail_id):
+        return False
+
+    monkeypatch.setattr(
+        "plugins.platforms.discord.adapter._send_inbox_mail_eigen_modal",
+        _fail_modal,
+    )
+    cid = "inboxmail:1a053f8ded6c3796:remindmenu"
+    interaction = _fake_inbox_interaction(cid, values=["eigen"])
+    handled = asyncio.run(_dispatch_inbox_mail_click(interaction, cid, {"11111"}, set()))
+    assert handled is True
+    kinds = [c[0] for c in interaction.response.calls]
+    assert "send_modal" not in kinds
+    assert kinds == ["send_message"]
+    text = interaction.response.calls[0][1]
+    assert text == "Dat is mislukt. Typ in #inbox wat je wilt."
+    kwargs = interaction.response.calls[0][2]
+    assert kwargs.get("ephemeral") is True
+
+
+def test_reminder_path_sanitizes_gmail_id_traversal(tmp_path, monkeypatch):
+    mod = _inbox_mod(tmp_path, monkeypatch)
+    now = datetime(2026, 8, 31, 10, 0, tzinfo=_BZ)
+    due = now + timedelta(hours=1)
+    evil = "../escape"
+    path = mod._save_reminder(evil, due, "x")
+    reminders = (tmp_path / "inbox-mail" / "reminders").resolve()
+    assert path.resolve().parent == reminders
+    assert not (tmp_path / "inbox-mail" / "escape.json").exists()
+    assert path.exists()
+    mod.mark_reminder_fired(evil)
+    assert not path.exists()
+
+
+def test_remind_choice_logs_stats_io_failure(tmp_path, monkeypatch, caplog):
+    import logging
+
+    mod = _inbox_mod(tmp_path, monkeypatch)
+    payload = parse_action_blocks(CAMERA_TEXT)[0]
+    mod.save_action_state(payload)
+    now = datetime(2026, 8, 30, 22, 10, tzinfo=_BZ)
+
+    def _boom(*_args, **_kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(mod, "append_reminder_choice", _boom)
+    with caplog.at_level(logging.ERROR):
+        result = mod.handle_remind_choice("1a053f8ded6c3796", "morgen-08", now=now)
+    assert result["ok"] is True
+    assert (tmp_path / "inbox-mail" / "reminders" / "1a053f8ded6c3796.json").exists()
+    assert any(rec.exc_info for rec in caplog.records)
+
+
+def test_learned_eigen_with_day_label_includes_day(tmp_path, monkeypatch):
+    mod = _inbox_mod(tmp_path, monkeypatch)
+    now = datetime(2026, 8, 31, 10, 0, tzinfo=_BZ)
+    _dump_stats(
+        mod,
+        [
+            _keuze("eigen:04-09:00", now - timedelta(days=2)),
+            _keuze("eigen:04-09:00", now - timedelta(days=1)),
+        ],
+    )
+    by_value = {o["value"]: o["label"] for o in mod.build_remind_menu_options(now)}
+    assert by_value["eigen:04-09:00"] == "Ochtend 09:00 (4e)"
+    assert len(by_value["eigen:04-09:00"]) <= 100
+
+
+def test_vrijdag_2353_logs_rounded_saturday_pattern(tmp_path, monkeypatch):
+    mod = _inbox_mod(tmp_path, monkeypatch)
+    payload = parse_action_blocks(CAMERA_TEXT)[0]
+    mod.save_action_state(payload)
+    now = datetime(2026, 8, 27, 10, 0, tzinfo=_BZ)  # donderdag
+    result = mod.handle_remind_choice(
+        "1a053f8ded6c3796",
+        "eigen",
+        now=now,
+        eigen_tekst="vrijdag 23:53",
+    )
+    due = datetime.fromisoformat(result["readback"]["due"])
+    assert due.strftime("%Y-%m-%d %H:%M") == "2026-08-28 23:53"
+    stats = json.loads((tmp_path / "inbox-mail" / "reminder_stats.json").read_text())
+    assert stats["keuzes"][-1]["patroon"] == "eigen:29-00:00"
