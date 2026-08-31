@@ -77,6 +77,10 @@ _TITLE_PROMPT_TEMPLATE = (
     "Rules:\n"
     "- 3 to 7 words, sentence case (capitalize only the first word and proper nouns).\n"
     "- Name what the user wants DONE, not that they asked a question.\n"
+    "- A message that ONLY tells you to save/process something (verwerk,\n"
+    "  verwerken, archiveer, sla op, save): title the SUBJECT being saved —\n"
+    "  what it's about, or the file/link's own name in readable form. Never\n"
+    "  start with the command word itself.\n"
     "- Keep technical terms, filenames, numbers, and error codes exact.\n"
     "- Drop filler words: the, this, my, a, an.\n"
     "- No trailing punctuation, no quotes, no tool names, no 'Title:' prefix.\n"
@@ -87,6 +91,8 @@ _TITLE_PROMPT_TEMPLATE = (
     'Good: {"title": "Postgres connection pool exhaustion"}\n'
     'Good: {"title": "Friendly greeting"}\n'
     'Too vague: {"title": "Code changes"}\n'
+    'Bad: {"title": "Verwerk document september_2026.pdf"}\n'
+    'Good: {"title": "September 2026 document"}\n'
     'Too long: {"title": "Investigate and fix the issue where the login button '
     'does not respond on mobile devices"}\n\n'
     'Reply with JSON only: {"title": "..."}'
