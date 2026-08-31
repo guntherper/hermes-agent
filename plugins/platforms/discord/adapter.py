@@ -435,6 +435,7 @@ _GATE_ENV_KEYS = (
     "DISCORD_ALLOWED_CHANNELS",
     "DISCORD_IGNORED_CHANNELS",
     "DISCORD_NO_THREAD_CHANNELS",
+    "DISCORD_AUTO_THREAD_CHANNELS",
     "DISCORD_FREE_RESPONSE_CHANNELS",
     "DISCORD_MISSED_MESSAGE_BACKFILL_CHANNELS",
     "DISCORD_ALLOW_ALL_USERS",
@@ -7198,6 +7199,10 @@ class DiscordAdapter(BasePlatformAdapter):
         """This adapter's DISCORD_NO_THREAD_CHANNELS list (per-profile)."""
         return self._gate_csv_set(self._gate_raw("no_thread_channels", "DISCORD_NO_THREAD_CHANNELS"))
 
+    def _get_auto_thread_channels(self) -> set:
+        """This adapter's DISCORD_AUTO_THREAD_CHANNELS list (per-profile)."""
+        return self._gate_csv_set(self._gate_raw("auto_thread_channels", "DISCORD_AUTO_THREAD_CHANNELS"))
+
     def _get_allowed_users(self) -> set:
         """This adapter's DISCORD_ALLOWED_USERS entries (per-profile, cleaned)."""
         raw = self._gate_raw("allow_from", "DISCORD_ALLOWED_USERS")
@@ -8647,6 +8652,7 @@ class DiscordAdapter(BasePlatformAdapter):
         #   discord.ignored_channels: Channel IDs where bot NEVER responds (even when mentioned)
         #   discord.allowed_channels: If set, bot ONLY responds in these channels (whitelist)
         #   discord.no_thread_channels: Channel IDs where bot responds directly without creating thread
+        #   discord.auto_thread_channels: Channel IDs that force auto-threading even in free-response
         #   discord.auto_thread: Auto-create thread on @mention in channels (default: true)
 
         thread_id = None
@@ -8736,9 +8742,13 @@ class DiscordAdapter(BasePlatformAdapter):
             no_thread_channels = self._get_no_thread_channels()
             # Free-response stays inline for casual chat, but an explicit
             # @mention still opens a thread (deliberate conversation start).
-            # no_thread_channels always wins.
+            # auto_thread_channels force-threads listed free-response
+            # channels for human authors. no_thread_channels always wins.
+            force_thread = bool(
+                channel_keys & self._get_auto_thread_channels()
+            ) and not getattr(message.author, "bot", False)
             skip_thread = bool(channel_keys & no_thread_channels) or (
-                is_free_channel and not mention_prefix
+                is_free_channel and not mention_prefix and not force_thread
             )
             auto_thread = os.getenv("DISCORD_AUTO_THREAD", "true").lower() in {"true", "1", "yes"}
             is_reply_message = getattr(message, "type", None) == discord.MessageType.reply
@@ -11346,6 +11356,14 @@ def _apply_yaml_config(yaml_cfg: dict, discord_cfg: dict) -> dict | None:
         seeded_extra["no_thread_channels"] = str(ntc)
         if not _skip_env_bridge and not os.getenv("DISCORD_NO_THREAD_CHANNELS"):
             os.environ["DISCORD_NO_THREAD_CHANNELS"] = str(ntc)
+    # auto_thread_channels: force auto-threading even in free-response channels
+    atc = discord_cfg.get("auto_thread_channels")
+    if atc is not None:
+        if isinstance(atc, list):
+            atc = ",".join(str(v) for v in atc)
+        seeded_extra["auto_thread_channels"] = str(atc)
+        if not _skip_env_bridge and not os.getenv("DISCORD_AUTO_THREAD_CHANNELS"):
+            os.environ["DISCORD_AUTO_THREAD_CHANNELS"] = str(atc)
     # history_backfill: recover missed channel messages for shared sessions
     # when require_mention is active.  Fetches messages between bot turns
     # and prepends them to the user message for context.
@@ -11450,7 +11468,7 @@ def register(ctx) -> None:
         # YAML→env config bridge — owns the translation of ``config.yaml``
         # ``discord:`` keys (require_mention, free_response_channels,
         # auto_thread, reactions, ignored_channels, allowed_channels,
-        # no_thread_channels, allow_mentions.*, reply_to_mode,
+        # no_thread_channels, auto_thread_channels, allow_mentions.*, reply_to_mode,
         # thread_require_mention) into ``DISCORD_*`` env vars that the
         # adapter reads via ``os.getenv()``.  Replaces the hardcoded block
         # that used to live in ``gateway/config.py``.  Hook contract: #24836.

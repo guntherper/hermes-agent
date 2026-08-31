@@ -111,6 +111,7 @@ def adapter(monkeypatch):
         "DISCORD_FREE_RESPONSE_CHANNELS",
         "DISCORD_AUTO_THREAD",
         "DISCORD_NO_THREAD_CHANNELS",
+        "DISCORD_AUTO_THREAD_CHANNELS",
         "DISCORD_ALLOWED_CHANNELS",
         "DISCORD_IGNORED_CHANNELS",
         "DISCORD_HISTORY_BACKFILL",
@@ -331,6 +332,130 @@ async def test_discord_free_response_channel_mention_spawns_thread(adapter, monk
     event = adapter.handle_message.await_args.args[0]
     assert event.text == "start a thread on this"  # mention stripped
     assert event.source.chat_type == "thread"  # auto-thread created
+
+
+@pytest.mark.asyncio
+async def test_auto_thread_channels_forces_thread_in_free_response(adapter, monkeypatch):
+    """A free-response channel listed in auto_thread_channels still gets a thread.
+
+    Without this, #inbox-style channels stay inline because free-response
+    skips auto-threading unless the message @mentions the bot.
+    """
+    monkeypatch.setenv("DISCORD_REQUIRE_MENTION", "true")
+    monkeypatch.setenv("DISCORD_FREE_RESPONSE_CHANNELS", "555")
+    monkeypatch.setenv("DISCORD_AUTO_THREAD_CHANNELS", "555")
+    monkeypatch.delenv("DISCORD_AUTO_THREAD", raising=False)  # default true
+
+    adapter._auto_create_thread = AsyncMock(
+        return_value=FakeThread(channel_id=999, parent=FakeTextChannel(channel_id=555))
+    )
+
+    message = make_message(
+        channel=FakeTextChannel(channel_id=555),
+        content="nieuws zonder mention",
+    )
+
+    await adapter._handle_message(message)
+
+    adapter._auto_create_thread.assert_awaited_once()
+    adapter.handle_message.assert_awaited_once()
+    event = adapter.handle_message.await_args.args[0]
+    assert event.source.chat_type == "thread"
+
+
+@pytest.mark.asyncio
+async def test_auto_thread_channels_does_not_force_thread_for_bot_author(adapter, monkeypatch):
+    """Bot authors (cron/triage posts) stay inline even in force-thread channels."""
+    monkeypatch.setenv("DISCORD_REQUIRE_MENTION", "true")
+    monkeypatch.setenv("DISCORD_FREE_RESPONSE_CHANNELS", "555")
+    monkeypatch.setenv("DISCORD_AUTO_THREAD_CHANNELS", "555")
+    monkeypatch.delenv("DISCORD_AUTO_THREAD", raising=False)
+
+    adapter._auto_create_thread = AsyncMock()
+
+    message = make_message(
+        channel=FakeTextChannel(channel_id=555),
+        content="cronbericht van de bot",
+    )
+    message.author.bot = True
+
+    await adapter._handle_message(message)
+
+    adapter._auto_create_thread.assert_not_awaited()
+    adapter.handle_message.assert_awaited_once()
+    event = adapter.handle_message.await_args.args[0]
+    assert event.source.chat_type == "group"
+
+
+@pytest.mark.asyncio
+async def test_no_thread_channels_wins_over_auto_thread_channels(adapter, monkeypatch):
+    """no_thread_channels always wins when a channel is in both lists."""
+    monkeypatch.setenv("DISCORD_REQUIRE_MENTION", "true")
+    monkeypatch.setenv("DISCORD_FREE_RESPONSE_CHANNELS", "555")
+    monkeypatch.setenv("DISCORD_AUTO_THREAD_CHANNELS", "555")
+    monkeypatch.setenv("DISCORD_NO_THREAD_CHANNELS", "555")
+    monkeypatch.delenv("DISCORD_AUTO_THREAD", raising=False)
+
+    adapter._auto_create_thread = AsyncMock()
+
+    message = make_message(
+        channel=FakeTextChannel(channel_id=555),
+        content="in beide lijsten",
+    )
+
+    await adapter._handle_message(message)
+
+    adapter._auto_create_thread.assert_not_awaited()
+    adapter.handle_message.assert_awaited_once()
+    event = adapter.handle_message.await_args.args[0]
+    assert event.source.chat_type == "group"
+
+
+@pytest.mark.asyncio
+async def test_auto_thread_channels_does_not_change_unlisted_free_response(adapter, monkeypatch):
+    """Free-response channels outside auto_thread_channels stay inline."""
+    monkeypatch.setenv("DISCORD_REQUIRE_MENTION", "true")
+    monkeypatch.setenv("DISCORD_FREE_RESPONSE_CHANNELS", "789")
+    monkeypatch.setenv("DISCORD_AUTO_THREAD_CHANNELS", "555")
+    monkeypatch.delenv("DISCORD_AUTO_THREAD", raising=False)
+
+    adapter._auto_create_thread = AsyncMock()
+
+    message = make_message(
+        channel=FakeTextChannel(channel_id=789),
+        content="casual chat in ander kanaal",
+    )
+
+    await adapter._handle_message(message)
+
+    adapter._auto_create_thread.assert_not_awaited()
+    adapter.handle_message.assert_awaited_once()
+    event = adapter.handle_message.await_args.args[0]
+    assert event.source.chat_type == "group"
+
+
+@pytest.mark.asyncio
+async def test_reply_in_auto_thread_channel_does_not_create_thread(adapter, monkeypatch):
+    """Quote-replies in a force-thread channel stay on the existing path (no new thread)."""
+    monkeypatch.setenv("DISCORD_REQUIRE_MENTION", "true")
+    monkeypatch.setenv("DISCORD_FREE_RESPONSE_CHANNELS", "555")
+    monkeypatch.setenv("DISCORD_AUTO_THREAD_CHANNELS", "555")
+    monkeypatch.delenv("DISCORD_AUTO_THREAD", raising=False)
+
+    adapter._auto_create_thread = AsyncMock()
+
+    message = make_message(
+        channel=FakeTextChannel(channel_id=555),
+        content="reply zonder mention",
+        msg_type=discord_platform.discord.MessageType.reply,
+    )
+
+    await adapter._handle_message(message)
+
+    adapter._auto_create_thread.assert_not_awaited()
+    adapter.handle_message.assert_awaited_once()
+    event = adapter.handle_message.await_args.args[0]
+    assert event.source.chat_type == "group"
 
 
 @pytest.mark.asyncio
