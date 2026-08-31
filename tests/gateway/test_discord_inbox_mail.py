@@ -8,6 +8,7 @@ camera-mail. ``Iets anders`` staat er altijd bij.
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -1048,3 +1049,47 @@ def test_vrijdag_2353_logs_rounded_saturday_pattern(tmp_path, monkeypatch):
     assert due.strftime("%Y-%m-%d %H:%M") == "2026-08-28 23:53"
     stats = json.loads((tmp_path / "inbox-mail" / "reminder_stats.json").read_text())
     assert stats["keuzes"][-1]["patroon"] == "eigen:29-00:00"
+
+
+def test_save_reminder_race_concurrent_writes(tmp_path, monkeypatch):
+    """Twee gelijktijdige saves op hetzelfde gmail_id mogen elkaar niet
+    laten crashen op de hernoeming (productiefout 2026-08-31 10:37)."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from plugins.platforms.discord import inbox_mail as mod
+
+    monkeypatch.setattr(mod, "STATE_DIR", tmp_path / "inbox-mail")
+    monkeypatch.setattr(
+        mod, "_reminders_dir", lambda: tmp_path / "inbox-mail" / "reminders"
+    )
+    now = datetime(2026, 8, 31, 12, 0, tzinfo=ZoneInfo("Europe/Brussels"))
+    errors = []
+
+    def save(minute):
+        try:
+            for _ in range(25):
+                mod._save_reminder(
+                    "race1",
+                    now.replace(minute=minute),
+                    "Herinner",
+                    onderwerp="Fwd: korting",
+                    van="Mobile Vikings",
+                )
+        except Exception as exc:  # pragma: no cover — alleen bij de bug
+            errors.append(exc)
+
+    threads = [threading.Thread(target=save, args=(m,)) for m in (5, 7)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert errors == []
+    saved = mod._reminder_path("race1")
+    assert saved.exists()
+    data = json.loads(saved.read_text())
+    assert data["due"].endswith(":07:00+02:00") or data["due"].endswith(":05:00+02:00")
+    # Geen achtergebleven rotzooi-tmp-bestanden
+    leftovers = list((tmp_path / "inbox-mail" / "reminders").glob("*.tmp*"))
+    assert leftovers == []

@@ -16,6 +16,7 @@ import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from uuid import uuid4
 
 PREFIX = "inboxmail:"
 OTHER_CODE = "other"
@@ -800,9 +801,19 @@ def _save_reminder(
         "onderwerp": onderwerp,
         "van": van,
     }
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    # Uniek tmp-suffix: twee gelijktijdige saves op hetzelfde gmail_id
+    # mogen elkaar niet onder de voeten lopen op één gedeelde .tmp-naam
+    # (rename faalt anders met FileNotFoundError op de source).
+    tmp = path.with_suffix(f".json.tmp-{uuid4().hex[:8]}")
+    try:
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
     return path
 
 
