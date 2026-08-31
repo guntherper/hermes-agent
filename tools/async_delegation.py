@@ -675,6 +675,9 @@ def _matches_session_selectors(
     )
 
 
+_LIVE_STATUSES = {"running", "stalling", "finalizing"}
+
+
 def has_live_for_session(
     session_key: str = "",
     origin_ui_session_id: str = "",
@@ -689,7 +692,7 @@ def has_live_for_session(
         return False
     with _records_lock:
         return any(
-            r.get("status") in {"running", "stalling", "finalizing"}
+            r.get("status") in _LIVE_STATUSES
             and _matches_session_selectors(
                 r,
                 session_key=session_key,
@@ -698,6 +701,62 @@ def has_live_for_session(
             )
             for r in _records.values()
         )
+
+
+def live_count_for_session(
+    session_key: str = "",
+    origin_ui_session_id: str = "",
+    parent_session_id: str = "",
+) -> int:
+    """Number of live async units owned by one session.
+
+    With no selectors, counts every live unit in this process (one-shot CLI
+    fallback when the session id has not settled).
+    """
+    with _records_lock:
+        if not session_key and not origin_ui_session_id and not parent_session_id:
+            return sum(1 for r in _records.values() if r.get("status") in _LIVE_STATUSES)
+        return sum(
+            1
+            for r in _records.values()
+            if r.get("status") in _LIVE_STATUSES
+            and _matches_session_selectors(
+                r,
+                session_key=session_key,
+                origin_ui_session_id=origin_ui_session_id,
+                parent_session_id=parent_session_id,
+            )
+        )
+
+
+def wait_until_idle_for_session(
+    session_key: str = "",
+    origin_ui_session_id: str = "",
+    parent_session_id: str = "",
+    *,
+    timeout_s: float,
+    poll_interval_s: float = 0.5,
+) -> tuple[bool, int]:
+    """Sleep-poll until this session has no live async units, or timeout.
+
+    Returns ``(timed_out, live_remaining)``. Does not sleep when already idle.
+    ``interrupt_all`` is intentionally NOT called here — shutdown cleanup is
+    the safety net.
+    """
+    interval = 0.5 if poll_interval_s <= 0 else float(poll_interval_s)
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    while True:
+        remaining = live_count_for_session(
+            session_key=session_key,
+            origin_ui_session_id=origin_ui_session_id,
+            parent_session_id=parent_session_id,
+        )
+        if remaining == 0:
+            return False, 0
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return True, remaining
+        time.sleep(min(interval, left))
 
 
 def _new_delegation_id() -> str:

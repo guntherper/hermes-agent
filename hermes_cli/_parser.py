@@ -431,6 +431,21 @@ def build_top_level_parser():
         help="Quiet mode for programmatic use: suppress banner, spinner, and tool previews. Only output the final response and session info.",
     )
     chat_parser.add_argument(
+        "--await-async",
+        nargs="?",
+        const=15,
+        default=None,
+        type=int,
+        metavar="TIMEOUT_MINUTES",
+        dest="await_async",
+        help=(
+            "One-shot (-q) only: after the final answer, wait for in-flight "
+            "async subagents to finish and print their results before exit. "
+            "Optional timeout in minutes (default 15). Off when omitted. "
+            "Ignored in interactive/gateway mode."
+        ),
+    )
+    chat_parser.add_argument(
         "--resume",
         "-r",
         metavar="SESSION_ID",
