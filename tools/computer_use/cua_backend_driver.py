@@ -109,9 +109,27 @@ def cua_driver_install_hint() -> str:
             "Or run `hermes tools` and enable the Computer Use toolset to install it automatically.")
 
 def _mcp_args_with_overlay_flag(args: List[str], driver_cmd: str = _CUA_DRIVER_DEFAULT_CMD) -> List[str]:
-    """Return *args* with ``--no-overlay`` appended when configured and supported."""
-    on = _cb()._cua_no_overlay() and _cua_driver_supports_no_overlay(driver_cmd)
-    return [*args, "--no-overlay"] if on else list(args)
+    """Return *args* with ``--no-overlay`` / ``--experimental-history`` appended when configured and supported."""
+    result = list(args)
+    if _cb()._cua_no_overlay() and _cua_driver_supports_no_overlay(driver_cmd):
+        if "--no-overlay" not in result:
+            result.append("--no-overlay")
+    if (
+        _cb()._cua_experimental_history()
+        and _cua_driver_supports_experimental_history(driver_cmd)
+        and "--experimental-history" not in result
+    ):
+        result.append("--experimental-history")
+    return result
+
+@functools.lru_cache(maxsize=1)
+def _cua_driver_supports_experimental_history(driver_cmd: str) -> bool:
+    """True if the installed cua-driver recognises ``--experimental-history``."""
+    try:
+        proc = _cb()._run_driver(driver_cmd, "--help", timeout=3.0)
+        return "--experimental-history" in (proc.stdout or "") + (proc.stderr or "")
+    except Exception:
+        return False
 
 @functools.lru_cache(maxsize=1)
 def _cua_driver_supports_no_overlay(driver_cmd: str) -> bool:
