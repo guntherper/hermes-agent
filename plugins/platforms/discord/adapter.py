@@ -867,33 +867,78 @@ class VoiceReceiver:
             pass
         return 0
 
+    def _take_completed_locked(self, now: float) -> list:
+        """Return completed utterances. Caller must already hold ``self._lock``."""
+        completed = []
+        ssrc_user_map = dict(self._ssrc_to_user)
+        ssrc_list = list(self._buffers.keys())
+
+        for ssrc in ssrc_list:
+            last_time = self._last_packet_time.get(ssrc, now)
+            silence_duration = now - last_time
+            buf = self._buffers[ssrc]
+            # 48kHz, 16-bit, stereo = 192000 bytes/sec
+            buf_duration = len(buf) / (self.SAMPLE_RATE * self.CHANNELS * 2)
+
+            if silence_duration >= self.SILENCE_THRESHOLD and buf_duration >= self.MIN_SPEECH_DURATION:
+                user_id = ssrc_user_map.get(ssrc, 0)
+                if not user_id:
+                    # SSRC unmapped (SPEAKING missing after rejoin) — infer from channel.
+                    user_id = self._infer_user_for_ssrc(ssrc)
+                if user_id:
+                    completed.append((user_id, bytes(buf)))
+                self._buffers[ssrc] = bytearray()
+                self._last_packet_time.pop(ssrc, None)
+            elif silence_duration >= self.SILENCE_THRESHOLD * 2:
+                # Stale buffer with no valid user — discard
+                self._buffers.pop(ssrc, None)
+                self._last_packet_time.pop(ssrc, None)
+
+        return completed
+
     def check_silence(self) -> list:
         """Return list of (user_id, pcm_bytes) for completed utterances."""
         now = time.monotonic()
         completed = []
         with self._lock:
+            for item in self._take_completed_locked(now):
+                completed.append(item)
+        return completed
+
+    def drain_for_live(self, watermarks: dict) -> tuple:
+        """Return ``(deltas, completed)`` for the Gemini live-STT path.
+
+        Under the same lock: first new bytes since each SSRC watermark, then
+        completed utterances. Watermarks of completed SSRCs are reset to 0.
+
+        *deltas* / *completed* are lists of ``(user_id, pcm48)``.
+        """
+        now = time.monotonic()
+        deltas = []
+
+        with self._lock:
             ssrc_user_map = dict(self._ssrc_to_user)
-            ssrc_list = list(self._buffers.keys())
-            for ssrc in ssrc_list:
-                last_time = self._last_packet_time.get(ssrc, now)
-                silence_duration = now - last_time
-                buf = self._buffers[ssrc]
-                # 48kHz, 16-bit, stereo = 192000 bytes/sec
-                buf_duration = len(buf) / (self.SAMPLE_RATE * self.CHANNELS * 2)
-                if silence_duration >= self.SILENCE_THRESHOLD and buf_duration >= self.MIN_SPEECH_DURATION:
+            for ssrc, buf in list(self._buffers.items()):
+                if not buf:
+                    continue
+                mark = watermarks.get(ssrc, 0)
+                if mark > len(buf):
+                    mark = 0
+                if len(buf) > mark:
                     user_id = ssrc_user_map.get(ssrc, 0)
                     if not user_id:
-                        # SSRC unmapped (SPEAKING missing after rejoin) — infer from channel.
                         user_id = self._infer_user_for_ssrc(ssrc)
+                        if user_id:
+                            ssrc_user_map[ssrc] = user_id
                     if user_id:
-                        completed.append((user_id, bytes(buf)))
-                    self._buffers[ssrc] = bytearray()
-                    self._last_packet_time.pop(ssrc, None)
-                elif silence_duration >= self.SILENCE_THRESHOLD * 2:
-                    # Stale buffer with no valid user — discard
-                    self._buffers.pop(ssrc, None)
-                    self._last_packet_time.pop(ssrc, None)
-        return completed
+                        deltas.append((user_id, bytes(buf[mark:])))
+                        watermarks[ssrc] = len(buf)
+            completed = self._take_completed_locked(now)
+            for ssrc in list(watermarks.keys()):
+                buf = self._buffers.get(ssrc)
+                if not buf:
+                    watermarks[ssrc] = 0
+            return deltas, completed
 
     def flush_pending(self) -> list:
         """Return buffered utterances that have not yet reached silence."""
@@ -1046,6 +1091,10 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
         self._voice_listen_tasks: Dict[int, asyncio.Task] = {}  # guild_id -> listen loop
         self._voice_input_callback: Optional[Callable] = None  # set by run.py
         self._on_voice_disconnect: Optional[Callable] = None  # set by run.py
+        # Lazy Gemini live-STT bridge (None until first listen tick / disabled).
+        self._gemini_live = None
+        self._gemini_live_checked = False
+        self._live_wm: Dict[int, dict] = {}  # guild_id -> {ssrc: byte_offset}
         # Voice-reply mode ("off"|"voice_only"|"all") per linked text-channel id (set by run.py) so
         # the inactivity timer keeps the bot in channel for /voice off, unlike /voice leave.
         self._voice_mode_getter: Optional[Callable] = None  # set by run.py
@@ -1569,8 +1618,8 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
         await self._emit_platform_event("message_deleted", lambda: self._message_event_parts(message, _extra))
 
     _REACTION_EMOJI_TEXT = {
-        "thumbsup": "👍", "+1": "👍",
-        "thumbsdown": "👎", "-1": "👎",
+        "thumbsup": "👍", "+1": "👍", "👍": "👍",
+        "thumbsdown": "👎", "-1": "👎", "👎": "👎",
     }
 
     async def _on_platform_reaction_add(self, payload) -> None:
@@ -3569,6 +3618,19 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
             for user_id, pcm_data in pending_inputs:
                 if self._is_allowed_user(str(user_id), guild=guild, is_dm=False):
                     await self._process_voice_input(guild_id, user_id, pcm_data)
+
+            bridge = getattr(self, "_gemini_live", None)
+            if bridge is not None:
+                closer = getattr(bridge, "close_guild", None)
+                if closer is not None:
+                    try:
+                        await closer(guild_id)
+                    except Exception:
+                        logger.debug("gemini-live close_guild failed", exc_info=True)
+            wm = getattr(self, "_live_wm", None)
+            if isinstance(wm, dict):
+                wm.pop(guild_id, None)
+
             # Tear down the mixer (stops the continuous outgoing stream).
             if getattr(self, "_voice_mixers", None) is not None:
                 self._voice_mixers.pop(guild_id, None)
@@ -4043,23 +4105,121 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
                             vc._connection.send_packet(b'\xf8\xff\xfe')
                     except Exception:
                         pass
-                completed = receiver.check_silence()
                 # Pass guild so role checks stay guild-scoped.
                 _vc_guild = self._client.get_guild(guild_id) if self._client is not None else None
-                for user_id, pcm_data in completed:
-                    if not self._is_allowed_user(str(user_id), guild=_vc_guild, is_dm=False):
-                        continue
-                    # User speech is activity too; keeps active listeners connected.
-                    self._reset_voice_timeout(guild_id)
-                    await self._process_voice_input(guild_id, user_id, pcm_data)
+                live = self._get_gemini_live()
+                if live is not None:
+                    if getattr(self, "_live_wm", None) is None:
+                        self._live_wm = {}
+                    wm = self._live_wm.setdefault(guild_id, {})
+                    deltas, completed = receiver.drain_for_live(wm)
+                    if deltas and not receiver._paused:
+                        try:
+                            await live.send_deltas(guild_id, deltas)
+                        except Exception as e:
+                            logger.warning("gemini-live send_deltas failed: %s", e)
+                    for user_id, pcm_data in completed:
+                        if not self._is_allowed_user(
+                            str(user_id),
+                            guild=_vc_guild,
+                            is_dm=False,
+                        ):
+                            continue
+                        self._reset_voice_timeout(guild_id)
+                        try:
+                            transcript = ""
+                            try:
+                                transcript = (await live.finalize(guild_id, user_id) or "").strip()
+                            except Exception as e:
+                                logger.warning("gemini-live finalize failed: %s", e)
+                            if transcript:
+                                await self._emit_voice_transcript(guild_id, user_id, transcript)
+                            else:
+                                logger.warning(
+                                    "gemini-live: empty finalize, falling back to file STT"
+                                )
+                                await self._process_voice_input(guild_id, user_id, pcm_data)
+                        except Exception as e:
+                            logger.warning(
+                                "Voice input processing failed: %s", e, exc_info=True,
+                            )
+                else:
+                    completed = receiver.check_silence()
+                    for user_id, pcm_data in completed:
+                        if not self._is_allowed_user(
+                            str(user_id),
+                            guild=_vc_guild,
+                            is_dm=False,
+                        ):
+                            continue
+                        # User speech is activity too; keeps active listeners connected.
+                        self._reset_voice_timeout(guild_id)
+                        await self._process_voice_input(guild_id, user_id, pcm_data)
         except asyncio.CancelledError:
             pass
         except Exception as e:
             logger.error("Voice listen loop error: %s", e, exc_info=True)
 
+    def _load_gemini_live_helper(self):
+        """Load ~/.hermes/scripts/gemini_live_stt.py via importlib (outside the repo)."""
+        import importlib.util
+
+        from hermes_constants import get_hermes_home
+
+        home = get_hermes_home()
+        path = home / "scripts" / "gemini_live_stt.py"
+        if not path.is_file() and home.parent.name == "profiles":
+            # Helper lives in the default Hermes home so it survives git pull
+            # and is shared across profiles.
+            path = home.parent.parent / "scripts" / "gemini_live_stt.py"
+        spec = importlib.util.spec_from_file_location("gemini_live_stt", path)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def _get_gemini_live(self):
+        """Lazy-build the live STT bridge when ``stt.discord_live`` is on."""
+        if getattr(self, "_gemini_live_checked", False):
+            return getattr(self, "_gemini_live", None)
+        self._gemini_live_checked = True
+        self._gemini_live = None
+        try:
+            mod = self._load_gemini_live_helper()
+            if mod is None:
+                logger.info("gemini-live: off (helper not loaded)")
+                return None
+            if not mod.discord_live_stt_enabled():
+                logger.info("gemini-live: off (stt.discord_live is off)")
+                return None
+            self._gemini_live = mod.try_build_bridge()
+            if self._gemini_live is None:
+                logger.info("gemini-live: off (bridge not built)")
+            else:
+                logger.info("gemini-live: on (bridge ready)")
+        except Exception as e:
+            logger.warning("gemini-live helper load failed: %s", e)
+            self._gemini_live = None
+        return self._gemini_live
+
+    async def _emit_voice_transcript(self, guild_id: int, user_id: int, transcript: str):
+        """Post-STT callback + whisper-hallucination filter."""
+        from tools.voice_mode import is_whisper_hallucination
+
+        transcript = (transcript or "").strip()
+        if not transcript or is_whisper_hallucination(transcript):
+            return
+        logger.info("Voice input from user %d: %s", user_id, transcript[:100])
+        if self._voice_input_callback:
+            await self._voice_input_callback(
+                guild_id=guild_id,
+                user_id=user_id,
+                transcript=transcript,
+            )
+
     async def _process_voice_input(self, guild_id: int, user_id: int, pcm_data: bytes):
         """Convert PCM -> WAV -> STT -> callback."""
-        from tools.voice_mode import is_whisper_hallucination
         tmp_f = tempfile.NamedTemporaryFile(suffix=".wav", prefix="vc_listen_", delete=False)
         wav_path = tmp_f.name
         tmp_f.close()
@@ -4070,13 +4230,7 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
             if not result.get("success"):
                 return
             transcript = result.get("transcript", "").strip()
-            if not transcript or is_whisper_hallucination(transcript):
-                return
-            logger.info("Voice input from user %d: %s", user_id, transcript[:100])
-            if self._voice_input_callback:
-                await self._voice_input_callback(
-                    guild_id=guild_id, user_id=user_id, transcript=transcript,
-                )
+            await self._emit_voice_transcript(guild_id, user_id, transcript)
         except Exception as e:
             # Surface ffmpeg's captured stderr from CalledProcessError, else log just says "exit status N".
             _ff_err = getattr(e, "stderr", None)
