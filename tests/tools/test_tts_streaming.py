@@ -276,7 +276,7 @@ def test_xai_ws_connect_does_not_forward_extra_headers_to_create_connection(monk
     monkeypatch.setitem(sys.modules, "tools.xai_http", fake_xai)
 
     streamer = ts.XAIStreamer({}, {"voice_id": "eve", "language": "en"})
-    frames = asyncio.run(streamer._drain_async("Eerste zin."))
+    frames = asyncio.run(streamer._collect_async("Eerste zin."))
 
     assert "extra_headers" not in captured["kwargs"]
     headers = captured["kwargs"]["additional_headers"]
@@ -339,7 +339,7 @@ def test_xai_ws_maps_unsupported_language_to_auto(monkeypatch):
     monkeypatch.setitem(sys.modules, "tools.xai_http", fake_xai)
 
     streamer = ts.XAIStreamer({}, {"voice_id": "eve", "language": "nl"})
-    asyncio.run(streamer._drain_async("Eerste zin."))
+    asyncio.run(streamer._collect_async("Eerste zin."))
     query = parse_qs(urlparse(captured["url"]).query)
     assert query["language"] == ["auto"]
     assert query["voice"] == ["eve"]
