@@ -44,6 +44,17 @@ _ensure_discord_mock()
 from plugins.platforms.discord.adapter import DiscordAdapter  # noqa: E402
 
 
+def test_unicode_and_named_thumbs_map_to_same_text():
+    """Discord unicode emoji.name is the character itself; both keys must resolve.
+
+    Named reactions (thumbsup/+1) and the unicode thumbs must produce the
+    same feedback text so ordinary 👍/👎 reactions are not dropped.
+    """
+    mapping = DiscordAdapter._REACTION_EMOJI_TEXT
+    assert mapping["👍"] == mapping["thumbsup"] == "👍"
+    assert mapping["👎"] == mapping["thumbsdown"] == "👎"
+
+
 class FakeTree:
     def __init__(self):
         self.commands = {}
