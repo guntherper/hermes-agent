@@ -371,8 +371,10 @@ class XAIStreamer(StreamingTTSProvider):
             return False
 
     def stream(self, text: str) -> Iterator[bytes]:
+        import asyncio
+
         try:
-            frames = self._collect_async(text)
+            frames = asyncio.run(self._collect_async(text))
         except Exception as exc:
             if not _is_xai_ws_http_reject(exc):
                 raise
@@ -387,7 +389,7 @@ class XAIStreamer(StreamingTTSProvider):
         """Whole-file HTTP TTS, but for one sentence, yielding PCM."""
         import requests
 
-        from tools.tts_tool import (
+        from tools.tts_tool_providers import (
             DEFAULT_XAI_BASE_URL,
             DEFAULT_XAI_LANGUAGE,
             DEFAULT_XAI_SAMPLE_RATE,
@@ -447,12 +449,8 @@ class XAIStreamer(StreamingTTSProvider):
             except Exception:
                 pass
 
-    def _collect_async(self, text: str) -> List[bytes]:
-        import asyncio
-
-        async def _drain() -> List[bytes]:
-            return [frame async for frame in self._async_frames(text)]
-        return asyncio.run(_drain())
+    async def _collect_async(self, text: str) -> List[bytes]:
+        return [frame async for frame in self._async_frames(text)]
 
     def _ws_url(self, voice: str, language: str, sample_rate: int) -> str:
         from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -473,7 +471,7 @@ class XAIStreamer(StreamingTTSProvider):
         import json as _json
         import websockets
 
-        from tools.tts_tool import (
+        from tools.tts_tool_providers import (
             DEFAULT_XAI_LANGUAGE,
             DEFAULT_XAI_SAMPLE_RATE,
             DEFAULT_XAI_VOICE_ID,
