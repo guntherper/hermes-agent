@@ -4776,6 +4776,10 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
         """This adapter's DISCORD_NO_THREAD_CHANNELS list (per-profile)."""
         return self._gate_csv_set(self._gate_raw("no_thread_channels", "DISCORD_NO_THREAD_CHANNELS"))
 
+    def _get_auto_thread_channels(self) -> set:
+        """This adapter's DISCORD_AUTO_THREAD_CHANNELS list (per-profile)."""
+        return self._gate_csv_set(self._gate_raw("auto_thread_channels", "DISCORD_AUTO_THREAD_CHANNELS"))
+
     def _get_allowed_users(self) -> set:
         """This adapter's DISCORD_ALLOWED_USERS entries (per-profile, cleaned)."""
         raw = self._gate_raw("allow_from", "DISCORD_ALLOWED_USERS")
@@ -5886,11 +5890,18 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
         auto_threaded_channel = None
         if not is_thread and not isinstance(message.channel, discord.DMChannel):
             no_thread_channels = self._get_no_thread_channels()
+            # auto_thread_channels force-threads listed free-response
+            # channels for human authors. no_thread_channels always wins.
+            force_thread = bool(
+                channel_keys & self._get_auto_thread_channels()
+            ) and not getattr(message.author, "bot", False)
             # Free-response channels normally reply inline (no thread) so they
             # stay lightweight. But an explicit @mention in a free-response
             # channel should still spawn a thread — the user is deliberately
             # starting a focused conversation. no_thread_channels always wins.
-            skip_thread = bool(channel_keys & no_thread_channels) or (is_free_channel and not mention_prefix)
+            skip_thread = bool(channel_keys & no_thread_channels) or (
+                is_free_channel and not mention_prefix and not force_thread
+            )
             auto_thread = self._extra_or_env_flag("auto_thread", "DISCORD_AUTO_THREAD", "true", truthy=True)
             is_reply_message = getattr(message, "type", None) == discord.MessageType.reply
             if auto_thread and not skip_thread and not is_voice_linked_channel and not is_reply_message:
@@ -7171,6 +7182,7 @@ def _apply_yaml_config(yaml_cfg: dict, discord_cfg: dict) -> dict | None:
     _gate("ignored_channels", "DISCORD_IGNORED_CHANNELS", from_platform_extra=False)
     _gate("allowed_channels", "DISCORD_ALLOWED_CHANNELS", from_platform_extra=False)
     _gate("no_thread_channels", "DISCORD_NO_THREAD_CHANNELS", from_platform_extra=False)
+    _gate("auto_thread_channels", "DISCORD_AUTO_THREAD_CHANNELS", from_platform_extra=False)
     # history_backfill: recover mention-gated channel messages between bot turns.
     if "history_backfill" in discord_cfg:
         seeded_extra["history_backfill"] = discord_cfg["history_backfill"]
