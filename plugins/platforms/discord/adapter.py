@@ -265,6 +265,7 @@ from gateway.platforms.base import (
     cache_image_from_url, cache_image_from_bytes_async, cache_audio_from_url, cache_audio_from_bytes_async,
     cache_document_from_bytes_async, SUPPORTED_DOCUMENT_TYPES, _TEXT_INJECT_EXTENSIONS,
     _prefix_within_utf16_limit, utf16_len, validate_inbound_media_size,
+    AudioFormat, StreamingTTSHandle,
 )
 from tools.url_safety import is_safe_url
 from gateway.platforms._shared import profile_scoped as _profile_scoped_config_load
@@ -3921,6 +3922,258 @@ class DiscordAdapter(BasePlatformAdapter):
         """Check if the bot is connected to a voice channel in this guild."""
         vc = self._voice_clients.get(guild_id)
         return vc is not None and vc.is_connected()
+
+    def _cached_text_channel(self, chat_id: str):
+        """Return a cached Discord channel for ``chat_id``, or None.
+
+        Cache-only (no ``fetch_channel``): streaming-TTS support is checked
+        on the hot path and must not hit the REST API.
+        """
+        client = getattr(self, "_client", None)
+        if client is None:
+            return None
+        try:
+            cid = int(chat_id)
+        except (TypeError, ValueError):
+            return None
+        getter = getattr(client, "get_channel", None)
+        if not callable(getter):
+            return None
+        try:
+            return getter(cid)
+        except Exception:
+            return None
+
+    def _guild_id_for_voice_chat(self, chat_id: str) -> Optional[int]:
+        """Return the guild bound to this text chat for voice, or None.
+
+        Discord threads have their own channel id. ``/voice join`` stores the
+        parent (or the thread) in ``_voice_text_channels``, so a later turn
+        whose ``chat_id`` is the thread must still resolve to the same guild
+        VC — otherwise streaming TTS silently skips and only whole-file TTS
+        (which uses ``event.guild``) plays.
+        """
+        chat_id_s = str(chat_id)
+        for gid, text_ch_id in self._voice_text_channels.items():
+            if str(text_ch_id) == chat_id_s:
+                return gid
+
+        for gid, source in getattr(self, "_voice_sources", {}).items():
+            if not isinstance(source, dict):
+                continue
+            if chat_id_s in {
+                str(source.get("chat_id") or ""),
+                str(source.get("thread_id") or ""),
+                str(source.get("parent_chat_id") or ""),
+            }:
+                return gid
+
+        channel = self._cached_text_channel(chat_id_s)
+        if channel is None:
+            return None
+        parent_id = getattr(channel, "parent_id", None)
+        if parent_id is not None:
+            for gid, text_ch_id in self._voice_text_channels.items():
+                if str(text_ch_id) == str(parent_id):
+                    return gid
+        guild = getattr(channel, "guild", None)
+        if guild is None:
+            return None
+        try:
+            gid = int(guild.id)
+        except (TypeError, ValueError):
+            return None
+        if gid in self._voice_text_channels or gid in self._voice_clients:
+            return gid
+        return None
+
+    def supports_streaming_tts(self, chat_id: str, audio_format: AudioFormat) -> bool:
+        """True only while a voice client is connected for this chat's guild."""
+        gid = self._guild_id_for_voice_chat(chat_id)
+        if gid is None:
+            return False
+        return self.is_in_voice_channel(gid)
+
+    async def begin_streaming_tts(
+        self,
+        chat_id: str,
+        audio_format: AudioFormat,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> Optional[StreamingTTSHandle]:
+        """Open PCM playback in the linked voice channel, or decline."""
+        gid = self._guild_id_for_voice_chat(chat_id)
+        if gid is None:
+            return None
+        vc = self._voice_clients.get(gid)
+        if not vc or not vc.is_connected():
+            return None
+
+        try:
+            from .streaming_pcm import DiscordStreamingTTSHandle, StreamingPCMSource
+        except ImportError:
+            from streaming_pcm import DiscordStreamingTTSHandle, StreamingPCMSource
+
+        source = StreamingPCMSource()
+        receiver = self._voice_receivers.get(gid)
+        if receiver is not None:
+            try:
+                receiver.pause()
+            except Exception:
+                receiver._paused = True
+
+        self._cancel_voice_timeout(gid)
+
+        handle = DiscordStreamingTTSHandle(
+            chat_id=chat_id,
+            audio_format=audio_format,
+            guild_id=gid,
+            source=source,
+            voice_client=vc,
+            receiver=receiver,
+        )
+
+        lead = b""
+        try:
+            lead = self._lead_silence_bytes()
+        except Exception:
+            lead = b""
+        if lead:
+            source.write(lead)
+
+        mixer = None
+        mixers = getattr(self, "_voice_mixers", None)
+        if mixers:
+            mixer = mixers.get(gid)
+        if mixer is not None:
+            try:
+                gain = float((getattr(self, "_voice_fx_cfg", None) or {}).get("speech_gain", 1.0))
+                mixer.play_speech_source(source, gain=gain)
+                handle.mixer = mixer
+            except Exception as exc:
+                logger.warning("streaming TTS mixer attach failed: %s", exc)
+                mixer = None
+                handle.mixer = None
+
+        if handle.mixer is None:
+            try:
+                wait_start = time.monotonic()
+                while vc.is_playing():
+                    if time.monotonic() - wait_start > 2.0:
+                        vc.stop()
+                        break
+                    await asyncio.sleep(0.05)
+
+                def _after(error):
+                    if error:
+                        logger.error("streaming TTS playback error: %s", error)
+
+                vc.play(source, after=_after)
+            except Exception as exc:
+                logger.warning("streaming TTS vc.play failed: %s", exc)
+                if receiver is not None:
+                    try:
+                        receiver.resume()
+                    except Exception:
+                        receiver._paused = False
+                self._reset_voice_timeout(gid)
+                return None
+
+        return handle
+
+    async def write_streaming_tts(self, handle: StreamingTTSHandle, chunk: bytes) -> None:
+        if handle is None or handle.aborted or getattr(handle, "closed", False):
+            return
+        source = getattr(handle, "source", None)
+        if source is None or getattr(source, "aborted", False):
+            return
+        if not chunk:
+            return
+        fmt = getattr(handle, "audio_format", None) or AudioFormat()
+        try:
+            source.write_pcm(chunk, fmt)
+        except Exception as exc:
+            logger.debug("write_streaming_tts convert/write failed: %s", exc)
+
+    async def finish_streaming_tts(
+        self, handle: StreamingTTSHandle, *, interrupted: bool = False,
+    ) -> None:
+        await self._close_streaming_tts(handle, abort=False)
+
+    async def abort_streaming_tts(
+        self, handle: StreamingTTSHandle, error: Optional[str] = None,
+    ) -> None:
+        await self._close_streaming_tts(handle, abort=True, error=error)
+
+    async def _close_streaming_tts(
+        self,
+        handle: Optional[StreamingTTSHandle],
+        *,
+        abort: bool,
+        error: Optional[str] = None,
+    ) -> None:
+        if handle is None:
+            return
+        already_closed = bool(getattr(handle, "closed", False))
+        if already_closed and not abort:
+            return
+        if abort and handle.aborted and already_closed:
+            return
+
+        handle.closed = True  # type: ignore[attr-defined]
+        source = getattr(handle, "source", None)
+        vc = getattr(handle, "voice_client", None)
+        mixer = getattr(handle, "mixer", None)
+        gid = getattr(handle, "guild_id", None)
+
+        try:
+            if abort:
+                handle.aborted = True
+                if source is not None:
+                    source.abort()
+                if mixer is not None:
+                    try:
+                        mixer.stop_speech()
+                    except Exception:
+                        pass
+                elif vc is not None:
+                    try:
+                        if vc.is_playing():
+                            vc.stop()
+                    except Exception:
+                        pass
+            else:
+                if source is not None:
+                    source.mark_finished()
+                should_wait = False
+                if mixer is not None:
+                    should_wait = True
+                elif vc is not None:
+                    try:
+                        should_wait = bool(vc.is_playing())
+                    except Exception:
+                        should_wait = False
+                if should_wait and source is not None:
+                    timeout = 30.0
+                    try:
+                        timeout = min(float(self._playback_timeout_limit()), 60.0)
+                    except Exception:
+                        pass
+                    await asyncio.to_thread(source.wait_drained, timeout)
+        finally:
+            receiver = getattr(handle, "receiver", None)
+            if receiver is not None:
+                try:
+                    receiver.resume()
+                except Exception:
+                    try:
+                        receiver._paused = False
+                    except Exception:
+                        pass
+            if gid is not None:
+                try:
+                    self._reset_voice_timeout(gid)
+                except Exception:
+                    pass
 
     def get_voice_channel_info(self, guild_id: int) -> Optional[Dict[str, Any]]:
         """Return voice channel info (name, members, count, speaking user IDs) or None if not connected."""
