@@ -223,8 +223,19 @@ def save_action_state(payload: Dict[str, Any]) -> Path:
     if not gmail_id:
         raise ValueError("gmail_id ontbreekt")
     path = _action_path(gmail_id)
+    existing = load_action_state(gmail_id)
     stored = dict(payload)
     stored["gmail_id"] = gmail_id
+    if existing:
+        # Herpost van dezelfde mail mag clicks niet opnieuw klikbaar maken:
+        # unie van consumed_codes, en velden die clicks nodig hebben behouden
+        # als het nieuwe blok ze weglaat.
+        merged = dict(existing)
+        old_codes = _consumed_codes(existing)
+        new_codes = _consumed_codes(stored)
+        merged.update(stored)
+        merged["consumed_codes"] = list(dict.fromkeys([*old_codes, *new_codes]))
+        stored = merged
     stored.setdefault("saved_at", datetime.now(_BRUSSELS).isoformat())
     _atomic_write_json(path, stored)
     return path
@@ -257,14 +268,13 @@ def prepare_delivery(text: str) -> Dict[str, Any]:
     }
 
 
-def _default_gmail_runner(argv: List[str]) -> Any:
-    cmd = ["python3", str(GAPI), *argv]
+def _run_json_process(cmd: List[str], timeout: int, timeout_label: str) -> Any:
     try:
         proc = subprocess.run(
-            cmd, capture_output=True, text=True, check=False, timeout=GMAIL_TIMEOUT_SECONDS,
+            cmd, capture_output=True, text=True, check=False, timeout=timeout,
         )
     except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(f"gmail-timeout na {GMAIL_TIMEOUT_SECONDS}s") from exc
+        raise RuntimeError(f"{timeout_label}-timeout na {timeout}s") from exc
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "").strip() or f"exit {proc.returncode}"
         raise RuntimeError(err)
@@ -275,6 +285,14 @@ def _default_gmail_runner(argv: List[str]) -> Any:
         return json.loads(raw)
     except json.JSONDecodeError:
         return {"raw": raw}
+
+
+def _default_gmail_runner(argv: List[str]) -> Any:
+    return _run_json_process(
+        ["python3", str(GAPI), *argv],
+        GMAIL_TIMEOUT_SECONDS,
+        "gmail",
+    )
 
 
 def _find_actie(payload: Dict[str, Any], code: str) -> Optional[Dict[str, Any]]:
@@ -1060,10 +1078,71 @@ def _mark_consumed(payload: Dict[str, Any], code: str) -> None:
     save_action_state(payload)
 
 
+DRIVE_TIMEOUT_SECONDS = 90
+
+
+def _drive_script() -> Path:
+    return _default_hermes_home() / "scripts" / "inbox_mail_drive.py"
+
+
+DRIVE_SCRIPT = _drive_script()
+
+
+def _is_drive_action(kind: str, code: str) -> bool:
+    return kind == "drive" or code == "drive"
+
+
+def _default_drive_runner(payload: Dict[str, Any], actie: Dict[str, Any]) -> Any:
+    gmail_id = str(payload.get("gmail_id") or "").strip()
+    cmd = ["python3", str(DRIVE_SCRIPT), "--gmail-id", gmail_id]
+    for key in ("datum", "leverancier", "nummer", "omschrijving", "soort"):
+        val = str(actie.get(key) or "").strip()
+        if val:
+            cmd.extend([f"--{key}", val])
+    return _run_json_process(cmd, DRIVE_TIMEOUT_SECONDS, "drive")
+
+
+def _handle_drive_click(
+    payload: Dict[str, Any],
+    actie: Dict[str, Any],
+    code: str,
+    drive_runner: Optional[Callable[[Dict[str, Any], Dict[str, Any]], Any]],
+) -> Dict[str, Any]:
+    runner_drive = drive_runner or _default_drive_runner
+    try:
+        readback = runner_drive(payload, actie)
+    except Exception:
+        logger.exception("inbox-mail drive-klik mislukt")
+        return _result(ok=False, mutated=False, message_nl=CLICK_FAIL_NL)
+    if not isinstance(readback, dict):
+        readback = {"raw": readback}
+    pad = str(readback.get("pad") or "").strip()
+    link = str(readback.get("webViewLink") or "").strip()
+    if not pad and not link:
+        return _result(
+            ok=False,
+            mutated=False,
+            message_nl="Drive-opslag gaf geen pad terug. Typ in #inbox wat je wilt.",
+        )
+    _mark_consumed(payload, code)
+    lines = ["Opgeslagen in Drive."]
+    if pad:
+        lines.append(pad)
+    if link:
+        lines.append(link)
+    return _result(
+        ok=True,
+        mutated=True,
+        message_nl="\n".join(lines),
+        readback=readback,
+    )
+
+
 def handle_click(
     custom_id: str,
     *,
     gmail_runner: Optional[Callable[[List[str]], Any]] = None,
+    drive_runner: Optional[Callable[[Dict[str, Any], Dict[str, Any]], Any]] = None,
     now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     parsed = parse_custom_id(custom_id)
@@ -1096,6 +1175,9 @@ def handle_click(
 
     kind = str(actie.get("kind") or "custom")
     label = str(actie.get("label") or code)
+
+    if _is_drive_action(kind, code):
+        return _handle_drive_click(payload, actie, code, drive_runner)
 
     if kind in {"send_draft", "send", "reply"}:
         concept = payload.get("concept") or {}
