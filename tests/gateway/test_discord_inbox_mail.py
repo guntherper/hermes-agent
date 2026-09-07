@@ -336,6 +336,199 @@ def test_click_custom_without_concept_shows_error_not_ok(tmp_path, monkeypatch):
     assert "geen concepttekst" in result["message_nl"].lower()
 
 
+def test_click_drive_kind_uploads_and_shows_bare_url(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    from plugins.platforms.discord import inbox_mail as mod
+
+    monkeypatch.setattr(mod, "STATE_DIR", tmp_path / "inbox-mail")
+    payload = {
+        "gmail_id": "drive01deadbeef",
+        "acties": [
+            {
+                "code": "drive",
+                "label": "Factuur opslaan in Drive",
+                "kind": "drive",
+                "datum": "2026-09-06",
+                "leverancier": "Art-Craft",
+                "nummer": "26070865",
+                "omschrijving": "TCL-55MQLED75K",
+            }
+        ],
+    }
+    mod.save_action_state(payload)
+    seen = []
+
+    def runner(pl, actie):
+        seen.append((pl["gmail_id"], actie["nummer"]))
+        return {
+            "pad": "Gezin/Administratie/2026/Facturen/2026-09-06_Art-Craft_26070865_TCL-55MQLED75K.pdf",
+            "webViewLink": "https://drive.google.com/file/d/abc/view",
+        }
+
+    result = handle_click(
+        "inboxmail:drive01deadbeef:drive",
+        gmail_runner=lambda argv: (_ for _ in ()).throw(AssertionError(argv)),
+        drive_runner=runner,
+    )
+    assert result["ok"] is True
+    assert result["mutated"] is True
+    assert seen == [("drive01deadbeef", "26070865")]
+    assert "https://drive.google.com/file/d/abc/view" in result["message_nl"]
+    assert "```" not in result["message_nl"]
+    again = handle_click(
+        "inboxmail:drive01deadbeef:drive",
+        drive_runner=lambda *_: (_ for _ in ()).throw(AssertionError("tweede klik")),
+    )
+    assert again["ok"] is False
+    assert "al uitgevoerd" in again["message_nl"].lower()
+
+
+def test_click_drive_code_works_even_if_kind_is_custom(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    from plugins.platforms.discord import inbox_mail as mod
+
+    monkeypatch.setattr(mod, "STATE_DIR", tmp_path / "inbox-mail")
+    payload = {
+        "gmail_id": "drive02deadbeef",
+        "acties": [
+            {"code": "drive", "label": "Factuur opslaan in Drive", "kind": "custom"}
+        ],
+    }
+    mod.save_action_state(payload)
+    result = handle_click(
+        "inboxmail:drive02deadbeef:drive",
+        drive_runner=lambda *_: {
+            "pad": "Gezin/Administratie/2026/Facturen/x.pdf",
+            "webViewLink": "https://drive.google.com/file/d/xyz/view",
+        },
+    )
+    assert result["ok"] is True
+    assert result["mutated"] is True
+    assert "geen concepttekst" not in result["message_nl"].lower()
+
+
+def test_prepare_delivery_keeps_consumed_send_refused(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    from plugins.platforms.discord import inbox_mail as mod
+
+    monkeypatch.setattr(mod, "STATE_DIR", tmp_path / "inbox-mail")
+    mod.prepare_delivery(CAMERA_TEXT)
+    first = handle_click(
+        "inboxmail:1a053f8ded6c3796:stuur",
+        gmail_runner=lambda argv: {"status": "sent"},
+    )
+    assert first["ok"] is True
+    # Herpost van dezelfde mail: het blok heeft geen consumed_codes.
+    mod.prepare_delivery(CAMERA_TEXT)
+    again = handle_click(
+        "inboxmail:1a053f8ded6c3796:stuur",
+        gmail_runner=lambda argv: (_ for _ in ()).throw(AssertionError("send opnieuw")),
+    )
+    assert again["ok"] is False
+    assert again["mutated"] is False
+    assert "al uitgevoerd" in again["message_nl"].lower()
+
+
+def test_save_keeps_concept_when_reposted_without_it(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    from plugins.platforms.discord import inbox_mail as mod
+
+    monkeypatch.setattr(mod, "STATE_DIR", tmp_path / "inbox-mail")
+    payload = parse_action_blocks(CAMERA_TEXT)[0]
+    mod.save_action_state(payload)
+    mod.save_action_state(
+        {
+            "gmail_id": payload["gmail_id"],
+            "acties": payload["acties"],
+        }
+    )
+    saved = mod.load_action_state(payload["gmail_id"])
+    assert saved is not None
+    assert saved["concept"]["to"] == "diether@ecoprotect.be"
+
+
+def test_click_drive_error_does_not_consume(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    from plugins.platforms.discord import inbox_mail as mod
+
+    monkeypatch.setattr(mod, "STATE_DIR", tmp_path / "inbox-mail")
+    payload = {
+        "gmail_id": "drive03deadbeef",
+        "acties": [
+            {"code": "drive", "label": "Factuur opslaan in Drive", "kind": "drive"}
+        ],
+    }
+    mod.save_action_state(payload)
+    result = handle_click(
+        "inboxmail:drive03deadbeef:drive",
+        drive_runner=lambda *_: (_ for _ in ()).throw(RuntimeError("drive down")),
+    )
+    assert result["ok"] is False
+    assert result["mutated"] is False
+    retry = handle_click(
+        "inboxmail:drive03deadbeef:drive",
+        drive_runner=lambda *_: {
+            "pad": "Gezin/Administratie/x.pdf",
+            "webViewLink": "https://drive.google.com/file/d/ok/view",
+        },
+    )
+    assert retry["ok"] is True
+    assert retry["mutated"] is True
+
+
+def test_click_drive_timeout_does_not_consume(tmp_path, monkeypatch):
+    import subprocess as sp
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    from plugins.platforms.discord import inbox_mail as mod
+
+    monkeypatch.setattr(mod, "STATE_DIR", tmp_path / "inbox-mail")
+    payload = {
+        "gmail_id": "drive04deadbeef",
+        "acties": [
+            {"code": "drive", "label": "Factuur opslaan in Drive", "kind": "drive"}
+        ],
+    }
+    mod.save_action_state(payload)
+
+    def _run(*args, **kwargs):
+        raise sp.TimeoutExpired(cmd="drive", timeout=kwargs.get("timeout") or 1)
+
+    monkeypatch.setattr(mod.subprocess, "run", _run)
+    result = handle_click("inboxmail:drive04deadbeef:drive")
+    assert result["ok"] is False
+    assert result["mutated"] is False
+    saved = mod.load_action_state("drive04deadbeef")
+    assert "drive" not in ((saved or {}).get("consumed_codes") or [])
+
+
+def test_click_drive_without_pad_or_link_does_not_consume(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    from plugins.platforms.discord import inbox_mail as mod
+
+    monkeypatch.setattr(mod, "STATE_DIR", tmp_path / "inbox-mail")
+    payload = {
+        "gmail_id": "drive05deadbeef",
+        "acties": [
+            {"code": "drive", "label": "Factuur opslaan in Drive", "kind": "drive"}
+        ],
+    }
+    mod.save_action_state(payload)
+    result = handle_click(
+        "inboxmail:drive05deadbeef:drive",
+        drive_runner=lambda *_: {},
+    )
+    assert result["ok"] is False
+    assert result["mutated"] is False
+    retry = handle_click(
+        "inboxmail:drive05deadbeef:drive",
+        drive_runner=lambda *_: {"pad": "Gezin/Administratie/y.pdf"},
+    )
+    assert retry["ok"] is True
+    assert retry["mutated"] is True
+    assert "Gezin/Administratie/y.pdf" in retry["message_nl"]
+
+
 def test_standalone_send_attaches_camera_buttons_not_a_fixed_set(tmp_path, monkeypatch):
     import asyncio
     from types import SimpleNamespace
@@ -1591,6 +1784,22 @@ def test_gmail_runner_has_timeout(tmp_path, monkeypatch):
     assert captured["timeout"] > 0
 
 
+def test_drive_runner_has_timeout(tmp_path, monkeypatch):
+    mod = _inbox_mod(tmp_path, monkeypatch)
+    captured = {}
+
+    def _run(*args, **kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(returncode=0, stdout="{}", stderr="")
+
+    monkeypatch.setattr(mod.subprocess, "run", _run)
+    monkeypatch.setattr(mod, "DRIVE_SCRIPT", tmp_path / "inbox_mail_drive.py")
+    tmp_path.joinpath("inbox_mail_drive.py").write_text("# stub\n")
+    mod._default_drive_runner({"gmail_id": "gid-drive"}, {})
+    assert captured.get("timeout") is not None
+    assert captured["timeout"] > 0
+
+
 def test_inbox_mail_state_dir_uses_home_not_hardcoded(tmp_path, monkeypatch):
     monkeypatch.delenv("INBOX_MAIL_STATE_DIR", raising=False)
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
@@ -1601,3 +1810,6 @@ def test_inbox_mail_state_dir_uses_home_not_hardcoded(tmp_path, monkeypatch):
     assert path == tmp_path / ".hermes" / "cron" / "state" / "inbox-mail"
     gapi = mod._gmail_api_script()
     assert "/home/gunther" not in str(gapi)
+    drive = mod._drive_script()
+    assert "/home/gunther" not in str(drive)
+    assert drive == tmp_path / ".hermes" / "scripts" / "inbox_mail_drive.py"

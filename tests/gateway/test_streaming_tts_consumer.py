@@ -447,13 +447,14 @@ class TestConsumerLifecycle:
 
 
 class TestOnDeltaNone:
-    """None-deltas (tool boundaries) must not reach the chunker."""
+    """None-deltas are segment boundaries: they flush the chunker, never feed it as text."""
 
-    def test_on_delta_none_is_ignored_without_feeding_chunker(self):
+    def test_on_delta_none_flushes_without_feeding_chunker(self):
         loop = asyncio.new_event_loop()
         try:
             consumer = _make_consumer(FakeVoiceAdapter(), "chat1", loop, FakeStreamer())
             fed = []
+            flushed = []
 
             class _Probe:
                 def feed(self, delta):
@@ -461,13 +462,16 @@ class TestOnDeltaNone:
                     return []
 
                 def flush(self):
+                    flushed.append(True)
                     return []
 
             consumer._chunker = _Probe()
             consumer.on_delta(None)
             consumer.on_delta("")
             consumer.on_delta("This is a complete spoken sentence. ")
-            assert fed == ["This is a complete spoken sentence. "]
+            # None is een segmentgrens: hij flusht en komt nooit als tekst binnen.
+            assert flushed == [True]
+            assert fed == ["", "This is a complete spoken sentence. "]
         finally:
             loop.close()
 
