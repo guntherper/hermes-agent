@@ -72,14 +72,11 @@ class StreamingTTSConsumer:
             return
         if not text:
             return
-        try:
-            for clause in self._chunker.feed(text):
-                self._queue.put_nowait(clause)
-        except queue.Full:
-            self._dropped = True
-            logger.debug("streaming TTS queue full, dropping clause")
-        except Exception:
-            logger.debug("streaming TTS on_delta error", exc_info=True)
+        self._enqueue_clauses(
+            self._chunker.feed(text),
+            "streaming TTS queue full, dropping clause",
+            log_errors=True,
+        )
 
     def finish(self) -> None:
         """Signal end-of-text: flush the chunker tail, then enqueue ``_DONE`` after all flushed
@@ -140,8 +137,12 @@ class StreamingTTSConsumer:
         return self._handle is not None
 
     async def _run(self) -> None:
-        """Drain clauses until a sentinel/abort, synthesise + write each, then finalise the stream;
-        a clause or finalise failure settles the outcome flags and aborts the adapter stream."""
+        """Drain clauses until a sentinel/abort, synthesise + write each, then finalise.
+
+        A clause failure after audible audio continues later sentences (no whole-file
+        replay). A failure before any audio aborts and lets the gateway fall back.
+        Dropped clauses (queue full) also prevent a clean ``completed`` outcome.
+        """
         if not await self._open_handle():
             return
         self._suppress_whole_file = False

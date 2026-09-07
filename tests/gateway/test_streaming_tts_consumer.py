@@ -79,6 +79,7 @@ class FakeVoiceAdapter:
 
     async def finish_streaming_tts(self, handle, *, interrupted=False):
         self.finish_count += 1
+        self.finish_interrupted = interrupted
 
     async def abort_streaming_tts(self, handle, error=None):
         self.abort_count += 1
@@ -350,8 +351,19 @@ class TestOnDeltaNone:
 
             consumer._chunker = _Probe()
             consumer.on_delta(None)
+            consumer.on_delta("")
             consumer.on_delta("This is a complete spoken sentence. ")
             assert fed == ["This is a complete spoken sentence. "]
+        finally:
+            loop.close()
+
+    def test_on_delta_empty_does_not_enqueue(self):
+        loop = asyncio.new_event_loop()
+        try:
+            consumer = _make_consumer(FakeVoiceAdapter(), "chat1", loop, FakeStreamer())
+            consumer.on_delta("")
+            consumer.on_delta(None)
+            assert consumer._queue.empty()
         finally:
             loop.close()
 
@@ -729,3 +741,26 @@ class TestGatewayOuterFinalisationNoNameError:
         # This is trivially true with a holder, but was NOT true when
         # the consumer was a run_sync local.
         _ = holder[0]
+
+
+class WriteFailAdapter(FakeVoiceAdapter):
+    async def write_streaming_tts(self, handle, chunk):
+        raise RuntimeError("disk full")
+
+
+class TestWriteFailureNotAudible:
+    def test_write_error_does_not_count_as_audible(self):
+        async def run(loop):
+            adapter = WriteFailAdapter()
+            streamer = FakeStreamer(chunks_per_clause=1)
+            consumer = _make_consumer(adapter, "chat1", loop, streamer)
+            consumer.start()
+            consumer.on_delta("This is a spoken sentence. ")
+            consumer.finish()
+            completed = await consumer.wait_complete(timeout=5.0)
+            assert completed is False
+            assert consumer.audible is False
+            assert consumer.suppress_whole_file is False
+            assert adapter.abort_count >= 1
+
+        _run_test(run)

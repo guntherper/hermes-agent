@@ -227,3 +227,48 @@ class TestAbortDropsLateChunks:
         await adapter.abort_streaming_tts(handle, error="again")
         assert handle.aborted is True
         assert recv._paused is False
+
+
+class TestFinishInterruptedAndWriteErrors:
+    @pytest.mark.asyncio
+    async def test_write_convert_error_does_not_swallow(self):
+        adapter = _make_adapter()
+        vc, recv = _bind_voice(adapter)
+        vc.play.side_effect = lambda source, after=None, **_k: None
+        handle = await adapter.begin_streaming_tts("123", AudioFormat())
+        assert handle is not None
+        handle.source.write_pcm = MagicMock(side_effect=RuntimeError("bad pcm"))
+        with pytest.raises(RuntimeError, match="bad pcm"):
+            await adapter.write_streaming_tts(handle, b"\x01\x00")
+
+    @pytest.mark.asyncio
+    async def test_finish_interrupted_skips_wait_drained(self):
+        adapter = _make_adapter()
+        vc, recv = _bind_voice(adapter)
+        vc.play.side_effect = lambda source, after=None, **_k: None
+        handle = await adapter.begin_streaming_tts("123", AudioFormat())
+        assert handle is not None
+        waited = {"n": 0}
+
+        def _wait(_timeout):
+            waited["n"] += 1
+            return True
+
+        handle.source.wait_drained = _wait
+        await adapter.finish_streaming_tts(handle, interrupted=True)
+        assert waited["n"] == 0
+
+    @pytest.mark.asyncio
+    async def test_finish_skips_wait_when_mixer_not_reading(self):
+        adapter = _make_adapter()
+        vc, recv = _bind_voice(adapter)
+        mixer = MagicMock()
+        mixer.speech_active = False
+        adapter._voice_mixers[111] = mixer
+        mixer.play_speech_source = MagicMock()
+        handle = await adapter.begin_streaming_tts("123", AudioFormat())
+        assert handle is not None
+        waited = {"n": 0}
+        handle.source.wait_drained = lambda _t: waited.__setitem__("n", waited["n"] + 1) or True
+        await adapter.finish_streaming_tts(handle)
+        assert waited["n"] == 0

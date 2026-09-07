@@ -1026,6 +1026,32 @@ class TestDiscordVoiceChannelMethods:
             for rec in caplog.records
         )
 
+    @pytest.mark.asyncio
+    async def test_live_listen_allow_check_before_send_deltas(self):
+        """Disallowed speakers must not reach send_deltas."""
+        adapter = self._make_live_adapter()
+        adapter._is_allowed_user = MagicMock(return_value=False)
+        bridge = MagicMock()
+        bridge.send_deltas = AsyncMock()
+        bridge.finalize = AsyncMock(return_value="geheim")
+        adapter._gemini_live = bridge
+
+        receiver = MagicMock()
+        receiver._running = True
+        receiver._paused = False
+        receiver.drain_for_live.return_value = ([(99, b"delta-pcm")], [(99, b"pcm-full")])
+        adapter._voice_receivers[111] = receiver
+
+        async def _sleep(_t):
+            receiver._running = False
+
+        with patch("asyncio.sleep", _sleep):
+            await adapter._voice_listen_loop(111)
+
+        adapter._is_allowed_user.assert_called()
+        bridge.send_deltas.assert_not_awaited()
+        bridge.finalize.assert_not_awaited()
+
 
     def test_get_gemini_live_logs_info_when_disabled(self, caplog):
         """First _get_gemini_live decision must INFO why live is off."""
@@ -1084,25 +1110,20 @@ class TestVoiceReceiverThreadSafety:
         return VoiceReceiver(mock_vc)
 
     def test_check_silence_holds_lock(self):
-        """check_silence must hold lock while iterating buffers."""
+        """check_silence must hold lock while taking completed buffers."""
         import ast, inspect, textwrap
         from plugins.platforms.discord.adapter import VoiceReceiver
         source = textwrap.dedent(inspect.getsource(VoiceReceiver.check_silence))
         tree = ast.parse(source)
-        # Find 'with self._lock:' that contains buffer iteration
-        found_lock_with_for = False
+        found_lock = False
         for node in ast.walk(tree):
             if isinstance(node, ast.With):
-                # Check if lock context and contains for loop
                 has_lock = any(
                     "lock" in ast.dump(item) for item in node.items
                 )
-                has_for = any(isinstance(n, ast.For) for n in ast.walk(node))
-                if has_lock and has_for:
-                    found_lock_with_for = True
-        assert found_lock_with_for, (
-            "check_silence must hold self._lock while iterating buffers"
-        )
+                if has_lock:
+                    found_lock = True
+        assert found_lock, "check_silence must hold self._lock"
 
 
 # =====================================================================

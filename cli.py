@@ -1087,11 +1087,9 @@ def _wait_for_oneshot_async_delegations(cli) -> None:
         poll_interval_s=0.5,
         **selectors,
     )
-    chunks = [
-        text
-        for text in (_format_awaited_async_output(evt) for evt in _drain_async_completion_events(session_id))
-        if text
-    ]
+    events = _drain_async_completion_events(session_id)
+    formatted = [_format_awaited_async_output(evt) for evt in events]
+    chunks = [text for text in formatted if text]
     if chunks:
         print()
         print("\n\n".join(chunks))
@@ -4630,7 +4628,7 @@ def main(
     pass_session_id: bool = False,
     ignore_user_config: bool = False,
     ignore_rules: bool = False,
-    await_async: int = None,
+    await_async: Optional[int] = None,
 ):
     """
     Hermes Agent CLI - Interactive AI Assistant

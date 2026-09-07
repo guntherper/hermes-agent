@@ -151,3 +151,57 @@ async def test_reactions_disabled_via_env(adapter, monkeypatch):
     adapter.send.assert_awaited_once()
 
 
+@pytest.mark.asyncio
+async def test_reaction_passes_guild_when_guild_id_present(adapter):
+    """Role checks need the guild object, not guild=None."""
+    guild = SimpleNamespace(id=555)
+    adapter._client.get_guild = MagicMock(return_value=guild)
+    channel = SimpleNamespace()
+    reacted = SimpleNamespace(
+        author=adapter._client.user,
+        channel=channel,
+        created_at=None,
+    )
+
+    async def _fetch(_mid):
+        return reacted
+
+    channel.fetch_message = _fetch
+    adapter._client.get_channel = MagicMock(return_value=channel)
+    adapter._is_allowed_user = MagicMock(return_value=True)
+    adapter.handle_message = AsyncMock()
+    adapter._reaction_handler = None
+
+    payload = SimpleNamespace(
+        user_id="42",
+        emoji=SimpleNamespace(name="👍"),
+        channel_id="123",
+        message_id="456",
+        guild_id="555",
+        member=SimpleNamespace(display_name="Gunther"),
+    )
+    await adapter._on_platform_reaction_add(payload)
+    kwargs = adapter._is_allowed_user.call_args.kwargs
+    assert kwargs.get("guild") is guild
+    adapter.handle_message.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_other_emoji_fires_observer_hook(adapter):
+    """Non-thumbs emoji still notify the observer, then stop."""
+    handler = AsyncMock()
+    adapter._reaction_handler = handler
+    adapter.handle_message = AsyncMock()
+    payload = SimpleNamespace(
+        user_id="42",
+        emoji=SimpleNamespace(name="🎉"),
+        channel_id="123",
+        message_id="456",
+        guild_id="555",
+        member=None,
+    )
+    await adapter._on_platform_reaction_add(payload)
+    handler.assert_awaited_once()
+    adapter.handle_message.assert_not_awaited()
+
+
