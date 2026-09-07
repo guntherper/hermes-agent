@@ -13,10 +13,11 @@ import logging
 import os
 import re
 import subprocess
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 PREFIX = "inboxmail:"
 OTHER_CODE = "other"
@@ -28,38 +29,42 @@ BLOCK_RE = re.compile(
     r"```(?:inbox-acties)\s*\n(.*?)```",
     re.DOTALL | re.IGNORECASE,
 )
-GMAIL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-CODE_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
 logger = logging.getLogger(__name__)
 
-_BRUSSELS = timezone(timedelta(hours=2))  # fallback; prefer zoneinfo below
-try:
-    from zoneinfo import ZoneInfo
-
-    _BRUSSELS = ZoneInfo("Europe/Brussels")
-except Exception:  # pragma: no cover
-    pass
+_BRUSSELS = ZoneInfo("Europe/Brussels")
+GMAIL_TIMEOUT_SECONDS = 45
+CLICK_FAIL_NL = "Dat is mislukt. Typ in #inbox wat je wilt."
+DEFAULT_CLOCK = (8, 0)
 
 
-def _hermes_home() -> Path:
+def _default_hermes_home() -> Path:
     # Inbox-mail cron + gateway draaien op het default-profiel. Een geremapte
-    # HOME (subprofiel) mag de state niet verplaatsen.
+    # HOME (subprofiel) mag de state niet verplaatsen — dus Path.home(), niet
+    # get_hermes_home().
+    return Path.home() / ".hermes"
+
+
+def _inbox_mail_state_dir() -> Path:
     override = os.environ.get("INBOX_MAIL_STATE_DIR")
     if override:
         return Path(override)
-    return Path("/home/gunther/.hermes/cron/state/inbox-mail")
+    return _default_hermes_home() / "cron" / "state" / "inbox-mail"
 
 
-STATE_DIR = _hermes_home()
-GAPI = Path(
-    "/home/gunther/.hermes/skills/productivity/google-workspace/scripts/google_api.py"
-)
+def _gmail_api_script() -> Path:
+    return (
+        _default_hermes_home()
+        / "skills"
+        / "productivity"
+        / "google-workspace"
+        / "scripts"
+        / "google_api.py"
+    )
 
 
-def view_timeout() -> None:
-    """Persistent views: None overleeft een gateway-herstart."""
-    return None
+STATE_DIR = _inbox_mail_state_dir()
+GAPI = _gmail_api_script()
 
 
 def custom_id_for(gmail_id: str, code: str) -> str:
@@ -199,18 +204,29 @@ def _action_path(gmail_id: str) -> Path:
     return _actions_dir() / f"{_safe_filename(gmail_id)}.json"
 
 
+def _atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f".json.tmp-{uuid4().hex[:8]}")
+    try:
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
 def save_action_state(payload: Dict[str, Any]) -> Path:
     gmail_id = str(payload.get("gmail_id") or "").strip()
     if not gmail_id:
         raise ValueError("gmail_id ontbreekt")
     path = _action_path(gmail_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
     stored = dict(payload)
     stored["gmail_id"] = gmail_id
     stored.setdefault("saved_at", datetime.now(_BRUSSELS).isoformat())
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(stored, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    _atomic_write_json(path, stored)
     return path
 
 
@@ -223,21 +239,6 @@ def load_action_state(gmail_id: str) -> Optional[Dict[str, Any]]:
     except Exception:
         return None
     return data if isinstance(data, dict) else None
-
-
-def load_all_action_states() -> List[Dict[str, Any]]:
-    folder = _actions_dir()
-    if not folder.exists():
-        return []
-    out: List[Dict[str, Any]] = []
-    for path in sorted(folder.glob("*.json")):
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        if isinstance(data, dict) and data.get("gmail_id"):
-            out.append(data)
-    return out
 
 
 def prepare_delivery(text: str) -> Dict[str, Any]:
@@ -258,7 +259,12 @@ def prepare_delivery(text: str) -> Dict[str, Any]:
 
 def _default_gmail_runner(argv: List[str]) -> Any:
     cmd = ["python3", str(GAPI), *argv]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, check=False, timeout=GMAIL_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"gmail-timeout na {GMAIL_TIMEOUT_SECONDS}s") from exc
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "").strip() or f"exit {proc.returncode}"
         raise RuntimeError(err)
@@ -272,9 +278,22 @@ def _default_gmail_runner(argv: List[str]) -> Any:
 
 
 def _find_actie(payload: Dict[str, Any], code: str) -> Optional[Dict[str, Any]]:
-    for actie in payload.get("acties") or []:
-        if isinstance(actie, dict) and str(actie.get("code") or "") == code:
+    wanted = str(code or "")
+    used_codes = {OTHER_CODE}
+    for idx, actie in enumerate(payload.get("acties") or []):
+        if not isinstance(actie, dict):
+            continue
+        label = _clip_label(actie.get("label") or "")
+        if not label:
+            continue
+        cde = _sanitize_code(actie.get("code") or "", f"a{idx}")
+        if cde in used_codes:
+            cde = f"{cde}{idx}"
+        used_codes.add(cde)
+        if cde == wanted:
             return actie
+        if len(used_codes) - 1 >= MAX_CONTENT_BUTTONS:
+            break
     return None
 
 
@@ -354,11 +373,7 @@ def append_reminder_choice(patroon: str, now: datetime) -> None:
         return
     stats = load_reminder_stats()
     stats["keuzes"].append({"patroon": code, "at": now.isoformat()})
-    path = _stats_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(stats, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    _atomic_write_json(_stats_path(), stats)
 
 
 def _round_minutes_to_quarter(minute: int) -> Tuple[int, int]:
@@ -526,11 +541,6 @@ _ORDINALEN = {
     "vijfde": 5, "5e": 5, "5de": 5,
     "laatste": -1,
 }
-_WEEKDAG_AFK = {
-    "ma": 0, "di": 1, "woe": 2, "wo": 2, "do": 3, "vr": 4,
-    "za": 5, "zo": 6,
-}
-
 
 _WEEKDAYS = {
     "maandag": 0,
@@ -595,6 +605,11 @@ def _parse_clock_fragment(chunk: str) -> Optional[Tuple[int, int]]:
         if 0 <= hour <= 23 and 0 <= minute <= 59:
             return hour, minute
     return None
+
+
+def _clock_or_default(fragment: Optional[str]) -> Tuple[int, int]:
+    clock = _parse_clock_fragment(fragment) if fragment else None
+    return clock if clock is not None else DEFAULT_CLOCK
 
 
 def _text_has_weekday(text: str) -> bool:
@@ -696,13 +711,11 @@ def parse_eigen_tijd(text: str, now: datetime) -> Tuple[datetime, bool]:
     if om and om.group(1) in _ORDINALEN:
         ordinaal = _ORDINALEN[om.group(1)]
         wd_txt = om.group(2)
-        weekday = _WEEKDAYS.get(wd_txt, _WEEKDAG_AFK.get(wd_txt))
+        weekday = _WEEKDAYS.get(wd_txt)
         if weekday is not None:
-            clock = _parse_clock_fragment(om.group(4)) if om.group(4) else (8, 0)
-            if clock is None:
-                clock = (8, 0)
+            hour, minute = _clock_or_default(om.group(4))
             due = _due_for_ordinaal_weekdag(
-                now, ordinaal, weekday, clock[0], clock[1],
+                now, ordinaal, weekday, hour, minute,
                 start_next_month=bool(om.group(3)),
             )
             return due, False
@@ -710,11 +723,7 @@ def parse_eigen_tijd(text: str, now: datetime) -> Tuple[datetime, bool]:
     parts = raw.split(None, 1)
     weekday = _WEEKDAYS.get(parts[0])
     if weekday is not None:
-        clock_part = parts[1] if len(parts) > 1 else "8u"
-        parsed_clock = _parse_clock_fragment(clock_part)
-        if parsed_clock is None:
-            parsed_clock = (8, 0)
-        hour, minute = parsed_clock
+        hour, minute = _clock_or_default(parts[1] if len(parts) > 1 else None)
         days_ahead = (weekday - now.weekday()) % 7
         candidate = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
         if days_ahead == 0 and candidate <= now:
@@ -746,10 +755,7 @@ def parse_eigen_tijd(text: str, now: datetime) -> Tuple[datetime, bool]:
                 rest = m.group(2) or ""
 
     if maand is not None:
-        clock = _parse_clock_fragment(rest) if rest else (8, 0)
-        if clock is None:
-            clock = (8, 0)
-        hour, minute = clock
+        hour, minute = _clock_or_default(rest or None)
         dag = int(dag_txt) if dag_txt is not None else 1
         if 1 <= dag <= 31:
             due = _due_for_exact_date(now, dag, maand, hour, minute)
@@ -765,7 +771,19 @@ def parse_eigen_tijd(text: str, now: datetime) -> Tuple[datetime, bool]:
         return candidate, False
 
     if re.fullmatch(r"\d+\s*[mhd]", raw) or raw in {"later", "ochtend", "morgen", "ochtend8"}:
-        return _parse_when(raw, now), False
+        text = (raw or "ochtend").strip().lower()
+        if text in {"", "later", "ochtend", "morgen", "ochtend8"}:
+            return next_morning_8(now), False
+        match = re.fullmatch(r"(\d+)\s*([mhd])", text)
+        if not match:
+            return next_morning_8(now), False
+        amount = int(match.group(1))
+        unit = match.group(2)
+        if unit == "m":
+            return now + timedelta(minutes=amount), False
+        if unit == "h":
+            return now + timedelta(hours=amount), False
+        return now + timedelta(days=amount), False
 
     return next_morning_8(now), True
 
@@ -918,22 +936,6 @@ def handle_remind_choice(
     }
 
 
-def _parse_when(when: str, now: datetime) -> datetime:
-    text = (when or "ochtend").strip().lower()
-    if text in {"", "later", "ochtend", "morgen", "ochtend8"}:
-        return next_morning_8(now)
-    match = re.fullmatch(r"(\d+)\s*([mhd])", text)
-    if not match:
-        return next_morning_8(now)
-    amount = int(match.group(1))
-    unit = match.group(2)
-    if unit == "m":
-        return now + timedelta(minutes=amount)
-    if unit == "h":
-        return now + timedelta(hours=amount)
-    return now + timedelta(days=amount)
-
-
 def format_reminder_ack(due: datetime, now: datetime, onderwerp: str) -> str:
     onderwerp = " ".join(str(onderwerp or "die mail").split()) or "die mail"
     day = due.date()
@@ -963,8 +965,6 @@ def _save_reminder(
     onderwerp: str = "",
     van: str = "",
 ) -> Path:
-    folder = _reminders_dir()
-    folder.mkdir(parents=True, exist_ok=True)
     path = _reminder_path(gmail_id)
     payload = {
         "gmail_id": gmail_id,
@@ -973,19 +973,7 @@ def _save_reminder(
         "onderwerp": onderwerp,
         "van": van,
     }
-    # Uniek tmp-suffix: twee gelijktijdige saves op hetzelfde gmail_id
-    # mogen elkaar niet onder de voeten lopen op één gedeelde .tmp-naam
-    # (rename faalt anders met FileNotFoundError op de source).
-    tmp = path.with_suffix(f".json.tmp-{uuid4().hex[:8]}")
-    try:
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        tmp.replace(path)
-    finally:
-        if tmp.exists():
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
+    _atomic_write_json(path, payload)
     return path
 
 
@@ -1039,6 +1027,39 @@ def format_reminder_fire(reminder: Dict[str, Any], action: Optional[Dict[str, An
     return "\n".join(lines)
 
 
+def _result(
+    *,
+    ok: bool,
+    mutated: bool,
+    message_nl: str,
+    readback: Any = None,
+    **extra: Any,
+) -> Dict[str, Any]:
+    out: Dict[str, Any] = {
+        "ok": ok,
+        "mutated": mutated,
+        "message_nl": message_nl,
+        "readback": readback,
+    }
+    out.update(extra)
+    return out
+
+
+def _consumed_codes(payload: Dict[str, Any]) -> List[str]:
+    raw = payload.get("consumed_codes") or []
+    if not isinstance(raw, list):
+        return []
+    return [str(c) for c in raw]
+
+
+def _mark_consumed(payload: Dict[str, Any], code: str) -> None:
+    consumed = _consumed_codes(payload)
+    if code not in consumed:
+        consumed.append(code)
+    payload["consumed_codes"] = consumed
+    save_action_state(payload)
+
+
 def handle_click(
     custom_id: str,
     *,
@@ -1047,36 +1068,34 @@ def handle_click(
 ) -> Dict[str, Any]:
     parsed = parse_custom_id(custom_id)
     if not parsed:
-        return {
-            "ok": False,
-            "mutated": False,
-            "message_nl": "Onbekende knop.",
-            "readback": None,
-        }
+        return _result(ok=False, mutated=False, message_nl="Onbekende knop.")
     gmail_id, code = parsed
     payload = load_action_state(gmail_id)
     if not payload:
-        return {
-            "ok": False,
-            "mutated": False,
-            "message_nl": "Die mail ken ik niet meer. Typ in #inbox wat je wilt.",
-            "readback": None,
-        }
+        return _result(
+            ok=False,
+            mutated=False,
+            message_nl="Die mail ken ik niet meer. Typ in #inbox wat je wilt.",
+        )
 
     runner = gmail_runner or _default_gmail_runner
     stamp = now or datetime.now(_BRUSSELS)
 
     if code == OTHER_CODE:
-        return {
-            "ok": True,
-            "mutated": False,
-            "message_nl": "Ok. Typ in #inbox wat je wilt dat er gebeurt.",
-            "readback": None,
-        }
+        return _result(
+            ok=True,
+            mutated=False,
+            message_nl="Ok. Typ in #inbox wat je wilt dat er gebeurt.",
+        )
 
     actie = _find_actie(payload, code)
-    kind = str((actie or {}).get("kind") or "custom")
-    label = str((actie or {}).get("label") or code)
+    if actie is None:
+        return _result(ok=False, mutated=False, message_nl="Onbekende knop.")
+    if code in _consumed_codes(payload):
+        return _result(ok=False, mutated=False, message_nl="Die actie is al uitgevoerd.")
+
+    kind = str(actie.get("kind") or "custom")
+    label = str(actie.get("label") or code)
 
     if kind in {"send_draft", "send", "reply"}:
         concept = payload.get("concept") or {}
@@ -1084,73 +1103,60 @@ def handle_click(
         subject = str(concept.get("subject") or "").strip()
         body = str(concept.get("body") or "").strip()
         if not to or not body:
-            return {
-                "ok": False,
-                "mutated": False,
-                "message_nl": "Er staat geen concept klaar om te versturen.",
-                "readback": None,
-            }
+            return _result(
+                ok=False,
+                mutated=False,
+                message_nl="Er staat geen concept klaar om te versturen.",
+            )
         argv = ["gmail", "send", "--to", to, "--body", body]
         if subject:
             argv.extend(["--subject", subject])
         readback = runner(argv)
-        return {
-            "ok": True,
-            "mutated": True,
-            "message_nl": f"{label}. Verstuurd.",
-            "readback": readback,
-        }
+        _mark_consumed(payload, code)
+        return _result(
+            ok=True,
+            mutated=True,
+            message_nl=f"{label}. Verstuurd.",
+            readback=readback,
+        )
 
     if kind == "archive":
         argv = ["gmail", "modify", gmail_id, "--remove-labels", "INBOX"]
         readback = runner(argv)
-        return {
-            "ok": True,
-            "mutated": True,
-            "message_nl": "Gearchiveerd.",
-            "readback": readback,
-        }
+        _mark_consumed(payload, code)
+        return _result(
+            ok=True,
+            mutated=True,
+            message_nl="Gearchiveerd.",
+            readback=readback,
+        )
 
     if kind == "remind":
         components = build_components_payload(payload)
         components.append(build_remind_menu_row(gmail_id, stamp))
-        return {
-            "ok": True,
-            "mutated": False,
-            "show_remind_menu": True,
-            "message_nl": "Kies wanneer je herinnerd wilt worden.",
-            "components": components,
-            "payload": payload,
-            "readback": None,
-        }
+        return _result(
+            ok=True,
+            mutated=False,
+            message_nl="Kies wanneer je herinnerd wilt worden.",
+            show_remind_menu=True,
+            components=components,
+            payload=payload,
+        )
 
     if kind == "custom":
         concept = payload.get("concept") or {}
         body = str(concept.get("body") or "").strip() if isinstance(concept, dict) else ""
         if not body:
-            return {
-                "ok": False,
-                "mutated": False,
-                "message_nl": "Er staat geen concepttekst klaar voor deze actie.",
-                "readback": None,
-            }
-        hint = "Kopieer deze tekst:"
-        if "notitie" in label.lower():
-            hint = "Kopieer dit naar het dossier op mijn.fluvius.be:"
-        return {
-            "ok": True,
-            "mutated": False,
-            "message_nl": f"{hint}\n```\n{body}\n```",
-            "readback": None,
-        }
+            return _result(
+                ok=False,
+                mutated=False,
+                message_nl="Er staat geen concepttekst klaar voor deze actie.",
+            )
+        hint = str(actie.get("copy_hint") or "").strip() or "Kopieer deze tekst:"
+        return _result(
+            ok=True,
+            mutated=False,
+            message_nl=f"{hint}\n```\n{body}\n```",
+        )
 
-    return {
-        "ok": True,
-        "mutated": False,
-        "message_nl": f"Ok, {label.lower()}.",
-        "readback": None,
-    }
-
-
-def is_inboxmail_interaction(custom_id: str) -> bool:
-    return bool(parse_custom_id(custom_id))
+    return _result(ok=True, mutated=False, message_nl=f"Ok, {label.lower()}.")
