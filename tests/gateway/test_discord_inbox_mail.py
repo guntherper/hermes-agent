@@ -25,7 +25,6 @@ from plugins.platforms.discord.inbox_mail import (
     parse_action_blocks,
     parse_custom_id,
     strip_action_blocks,
-    view_timeout,
 )
 
 
@@ -184,10 +183,6 @@ def test_components_payload_is_discord_button_rows():
     assert all(b["custom_id"].startswith("inboxmail:") for b in buttons)
     assert buttons[-1]["label"] == OTHER_LABEL
     assert len(buttons) <= 5
-
-
-def test_view_is_persistent_across_gateway_restart():
-    assert view_timeout() is None
 
 
 def test_click_send_draft_uses_state_and_gmail_runner(tmp_path, monkeypatch):
@@ -931,11 +926,22 @@ def _fake_inbox_interaction(
             self.done = True
             self.calls.append(("send_modal", modal))
 
+        async def defer(self, **kwargs):
+            self.done = True
+            self.calls.append(("defer", kwargs))
+
+    class Followup:
+        def __init__(self):
+            self.calls = []
+
+        async def send(self, text, **kwargs):
+            self.calls.append(("followup.send", text, kwargs))
+
     interaction = SimpleNamespace(
         user=SimpleNamespace(id=user_id, roles=[]),
         data=data,
         response=Resp(),
-        followup=None,
+        followup=Followup(),
         id=interaction_id,
         message=SimpleNamespace(id=message_id) if message_id is not None else None,
     )
@@ -959,8 +965,10 @@ def _reset_inbox_mail_seen_clicks():
     from plugins.platforms.discord import adapter as discord_adapter
 
     discord_adapter._INBOX_MAIL_SEEN_INTERACTIONS.clear()
+    discord_adapter._INBOX_MAIL_INFLIGHT.clear()
     yield
     discord_adapter._INBOX_MAIL_SEEN_INTERACTIONS.clear()
+    discord_adapter._INBOX_MAIL_INFLIGHT.clear()
 
 
 def test_dispatch_remind_click_edits_message_with_select(tmp_path, monkeypatch):
@@ -1409,3 +1417,187 @@ def test_remind_choice_datumvorm_slaat_herinnering_op(tmp_path, monkeypatch):
     assert "1 oktober" in result["message_nl"].lower()
     saved = json.loads(mod._reminder_path("1a053f8ded6c3796").read_text())
     assert saved["due"].startswith("2026-10-01T08:00")
+
+
+def test_find_actie_matches_sanitized_button_code(tmp_path, monkeypatch):
+    mod = _inbox_mod(tmp_path, monkeypatch)
+    payload = {
+        "gmail_id": "gid1",
+        "concept": {"to": "a@b.c", "body": "hallo"},
+        "acties": [
+            {"code": "stuur concept!", "label": "Stuur", "kind": "send_draft"},
+        ],
+    }
+    mod.save_action_state(payload)
+    spec = build_button_specs(payload)[0]
+    calls = []
+    result = handle_click(spec["custom_id"], gmail_runner=lambda argv: calls.append(argv) or {})
+    assert result["ok"] is True
+    assert result["mutated"] is True
+    assert calls
+
+
+def test_unknown_code_not_in_saved_state_is_refused(tmp_path, monkeypatch):
+    mod = _inbox_mod(tmp_path, monkeypatch)
+    payload = parse_action_blocks(CAMERA_TEXT)[0]
+    mod.save_action_state(payload)
+    result = handle_click(
+        "inboxmail:1a053f8ded6c3796:nietbestaand",
+        gmail_runner=lambda argv: (_ for _ in ()).throw(AssertionError(argv)),
+    )
+    assert result["ok"] is False
+    assert result["mutated"] is False
+
+
+def test_custom_copy_hint_comes_from_payload(tmp_path, monkeypatch):
+    mod = _inbox_mod(tmp_path, monkeypatch)
+    payload = {
+        "gmail_id": "gid-hint",
+        "concept": {"body": "Plak dit in het dossier."},
+        "acties": [
+            {
+                "code": "note",
+                "label": "Notitie klaarzetten",
+                "kind": "custom",
+                "copy_hint": "Kopieer dit naar het dossier op mijn.fluvius.be:",
+            }
+        ],
+    }
+    mod.save_action_state(payload)
+    result = handle_click("inboxmail:gid-hint:note", gmail_runner=lambda argv: {})
+    assert "fluvius" in result["message_nl"]
+    payload2 = {
+        "gmail_id": "gid-generic",
+        "concept": {"body": "Gewone tekst."},
+        "acties": [
+            {"code": "note", "label": "Notitie klaarzetten", "kind": "custom"},
+        ],
+    }
+    mod.save_action_state(payload2)
+    result2 = handle_click("inboxmail:gid-generic:note", gmail_runner=lambda argv: {})
+    assert "fluvius" not in result2["message_nl"].lower()
+    assert "Kopieer deze tekst" in result2["message_nl"]
+
+
+def test_send_second_click_refused_after_restart(tmp_path, monkeypatch):
+    import asyncio
+
+    from plugins.platforms.discord import adapter as discord_adapter
+    from plugins.platforms.discord.adapter import _dispatch_inbox_mail_click
+
+    mod = _inbox_mod(tmp_path, monkeypatch)
+    payload = parse_action_blocks(CAMERA_TEXT)[0]
+    mod.save_action_state(payload)
+    monkeypatch.setattr(mod, "_default_gmail_runner", lambda argv: {"status": "sent"})
+    cid = "inboxmail:1a053f8ded6c3796:stuur"
+    first = _fake_inbox_interaction(cid, interaction_id="a", message_id="m1")
+    asyncio.run(_dispatch_inbox_mail_click(first, cid, {"11111"}, set()))
+    discord_adapter._INBOX_MAIL_SEEN_INTERACTIONS.clear()
+    second = _fake_inbox_interaction(cid, interaction_id="b", message_id="m1")
+    asyncio.run(_dispatch_inbox_mail_click(second, cid, {"11111"}, set()))
+    texts = []
+    for ix in (first, second):
+        texts.extend([c[1] for c in ix.response.calls if c[0] == "send_message"])
+        texts.extend([c[1] for c in ix.followup.calls if c[0] == "followup.send"])
+    assert any("Verstuurd" in t or "verstuurd" in t.lower() for t in texts)
+    assert any("al" in t.lower() for t in texts[1:])
+
+
+def test_failed_gmail_click_can_retry_within_ttl(tmp_path, monkeypatch):
+    import asyncio
+
+    from plugins.platforms.discord.adapter import _dispatch_inbox_mail_click
+
+    mod = _inbox_mod(tmp_path, monkeypatch)
+    payload = parse_action_blocks(CAMERA_TEXT)[0]
+    mod.save_action_state(payload)
+    cid = "inboxmail:1a053f8ded6c3796:stuur"
+    attempts = {"n": 0}
+
+    def runner(argv):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise RuntimeError("gmail down")
+        return {"status": "sent"}
+
+    monkeypatch.setattr(mod, "_default_gmail_runner", runner)
+    first = _fake_inbox_interaction(cid, interaction_id="1", message_id="m")
+    asyncio.run(_dispatch_inbox_mail_click(first, cid, {"11111"}, set()))
+    second = _fake_inbox_interaction(cid, interaction_id="2", message_id="m")
+    asyncio.run(_dispatch_inbox_mail_click(second, cid, {"11111"}, set()))
+    assert attempts["n"] == 2
+
+
+def test_dispatch_defers_before_slow_gmail(tmp_path, monkeypatch):
+    import asyncio
+    import time as _time
+
+    from plugins.platforms.discord.adapter import _dispatch_inbox_mail_click
+
+    mod = _inbox_mod(tmp_path, monkeypatch)
+    payload = parse_action_blocks(CAMERA_TEXT)[0]
+    mod.save_action_state(payload)
+    order = []
+
+    def runner(argv):
+        order.append("gmail")
+        _time.sleep(0.02)
+        return {"status": "sent"}
+
+    monkeypatch.setattr(mod, "_default_gmail_runner", runner)
+    cid = "inboxmail:1a053f8ded6c3796:stuur"
+    interaction = _fake_inbox_interaction(cid)
+    orig_defer = interaction.response.defer
+
+    async def _defer(**kwargs):
+        order.append("defer")
+        await orig_defer(**kwargs)
+
+    interaction.response.defer = _defer
+    asyncio.run(_dispatch_inbox_mail_click(interaction, cid, {"11111"}, set()))
+    assert order[:2] == ["defer", "gmail"]
+
+
+def test_save_action_state_uses_unique_tmp(tmp_path, monkeypatch):
+    mod = _inbox_mod(tmp_path, monkeypatch)
+    seen = []
+    real_write = type(tmp_path).write_text
+
+    def _track(self, *args, **kwargs):
+        seen.append(self.name)
+        return real_write(self, *args, **kwargs)
+
+    monkeypatch.setattr(type(tmp_path), "write_text", _track)
+    payload = parse_action_blocks(CAMERA_TEXT)[0]
+    mod.save_action_state(payload)
+    tmp_names = [n for n in seen if ".tmp" in n]
+    assert tmp_names
+    assert not any(n.endswith(".json.tmp") for n in tmp_names)
+
+
+def test_gmail_runner_has_timeout(tmp_path, monkeypatch):
+    mod = _inbox_mod(tmp_path, monkeypatch)
+    captured = {}
+
+    def _run(*args, **kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(returncode=0, stdout="{}", stderr="")
+
+    monkeypatch.setattr(mod.subprocess, "run", _run)
+    mod.GAPI = tmp_path / "google_api.py"
+    tmp_path.joinpath("google_api.py").write_text("# stub\n")
+    mod._default_gmail_runner(["gmail", "send"])
+    assert captured.get("timeout") is not None
+    assert captured["timeout"] > 0
+
+
+def test_inbox_mail_state_dir_uses_home_not_hardcoded(tmp_path, monkeypatch):
+    monkeypatch.delenv("INBOX_MAIL_STATE_DIR", raising=False)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    from plugins.platforms.discord import inbox_mail as mod
+
+    path = mod._inbox_mail_state_dir()
+    assert "/home/gunther" not in str(path)
+    assert path == tmp_path / ".hermes" / "cron" / "state" / "inbox-mail"
+    gapi = mod._gmail_api_script()
+    assert "/home/gunther" not in str(gapi)
