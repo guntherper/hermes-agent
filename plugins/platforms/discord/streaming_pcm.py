@@ -51,7 +51,14 @@ def pcm_to_discord(
     fmt: AudioFormat,
     ratecv_state: Any = None,
 ) -> Tuple[bytes, Any]:
-    """Convert a PCM chunk to 48 kHz stereo s16le. Keeps ``ratecv`` state."""
+    """Convert a PCM chunk to 48 kHz stereo s16le. Keeps ``ratecv`` state.
+
+    ``audioop`` is used for width conversion, non-s16 stereo packing, and
+    non-integer resampling. Integer 24→48 kHz and s16 mono→stereo stay
+    in pure Python (audioop.tostereo is gone in 3.13).
+    """
+    import audioop
+
     if not pcm:
         return b"", ratecv_state
     width = int(getattr(fmt, "sample_width", None) or DISCORD_WIDTH)
@@ -59,11 +66,9 @@ def pcm_to_discord(
     rate = int(getattr(fmt, "sample_rate", None) or DISCORD_RATE)
 
     if width != DISCORD_WIDTH:
-        import audioop
         pcm = audioop.lin2lin(pcm, width, DISCORD_WIDTH)
         width = DISCORD_WIDTH
     if channels == 1:
-        # Duplicate mono into L/R without audioop (avoids 3.13 removal).
         if width == 2:
             mono = array.array("h")
             mono.frombytes(pcm)
@@ -71,11 +76,9 @@ def pcm_to_discord(
             stereo.extend(s for sample in mono for s in (sample, sample))
             pcm = stereo.tobytes()
         else:
-            import audioop
             pcm = audioop.tostereo(pcm, width, 1, 1)
         channels = DISCORD_CHANNELS
     elif channels != DISCORD_CHANNELS:
-        import audioop
         pcm = audioop.tomono(pcm, width, 0.5, 0.5)
         pcm = audioop.tostereo(pcm, width, 1, 1)
         channels = DISCORD_CHANNELS
@@ -83,7 +86,6 @@ def pcm_to_discord(
         if DISCORD_RATE % rate == 0:
             pcm = _repeat_frames(pcm, width, channels, DISCORD_RATE // rate)
         else:
-            import audioop
             pcm, ratecv_state = audioop.ratecv(
                 pcm, width, channels, rate, DISCORD_RATE, ratecv_state,
             )

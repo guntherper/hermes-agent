@@ -61,6 +61,23 @@ def test_await_async_cannot_sit_between_q_and_query():
     assert exc.value.code == 2
 
 
+def test_await_async_annotation_accepts_none():
+    import inspect
+    from typing import Union, get_args, get_origin
+
+    import cli as cli_mod
+
+    hint = inspect.signature(cli_mod.main).parameters["await_async"].annotation
+    origin = get_origin(hint)
+    args = get_args(hint)
+    allows_none = (
+        hint is type(None)
+        or type(None) in args
+        or (origin is Union and type(None) in args)
+    )
+    assert allows_none, f"await_async annotation {hint!r} must accept None"
+
+
 # ── wait_until_idle_for_session ──────────────────────────────────────────────
 
 
