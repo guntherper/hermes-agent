@@ -891,11 +891,8 @@ class VoiceReceiver:
     def check_silence(self) -> list:
         """Return list of (user_id, pcm_bytes) for completed utterances."""
         now = time.monotonic()
-        completed = []
         with self._lock:
-            for item in self._take_completed_locked(now):
-                completed.append(item)
-        return completed
+            return self._take_completed_locked(now)
 
     def drain_for_live(self, watermarks: dict) -> tuple:
         """Return ``(deltas, completed)`` for the Gemini live-STT path.
@@ -1640,7 +1637,25 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
                 # discord.PartialEmoji: str() gives :name: for customs.
                 reaction_text = self._REACTION_EMOJI_TEXT.get(str(emoji))
             if reaction_text is None:
-                return  # not a feedback emoji — ignore entirely
+                # Not a feedback emoji — observer only, then ignore.
+                reaction_handler = getattr(self, "_reaction_handler", None)
+                if reaction_handler is not None:
+                    try:
+                        await reaction_handler({
+                            "platform": "discord",
+                            "event_name": "reaction:added",
+                            "reaction": name,
+                            "user_id": user_id,
+                            "channel_id": str(getattr(payload, "channel_id", "") or ""),
+                            "message_ts": str(getattr(payload, "message_id", "") or ""),
+                            "raw_event": payload,
+                        })
+                    except Exception:
+                        logger.debug(
+                            "[%s] reaction hook forwarding failed", self.name,
+                            exc_info=True,
+                        )
+                return
             action = "added"
 
             channel_id = str(getattr(payload, "channel_id", "") or "")
@@ -1696,8 +1711,13 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
             # Authorization: reuse the allowed-user check with the reacting
             # user's identity (fail closed).
             member = getattr(payload, "member", None)
-            user_repr = member if member is not None else None
-            if not self._is_allowed_user(user_id, user_repr, guild=None, is_dm=False,
+            guild_obj = None
+            if guild_id and self._client is not None:
+                try:
+                    guild_obj = self._client.get_guild(int(guild_id))
+                except (TypeError, ValueError):
+                    guild_obj = None
+            if not self._is_allowed_user(user_id, member, guild=guild_obj, is_dm=False,
                                          channel_ids={chat_for_source}):
                 return
 
@@ -1705,7 +1725,7 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
                 chat_id=chat_for_source,
                 chat_type="thread" if thread_id else "group",
                 user_id=user_id,
-                user_name=getattr(user_repr, "display_name", None),
+                user_name=getattr(member, "display_name", None),
                 thread_id=thread_id,
                 guild_id=guild_id,
                 message_id=message_id,
@@ -3043,7 +3063,7 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
                             allowed_role_ids=self._allowed_role_ids,
                         )
                     except Exception:
-                        logger.exception("[%s] inbox-mail view bouwen mislukt", self.name)
+                        logger.exception("[%s] inbox-mail view build failed", self.name)
             formatted = self.format_message(content)
             chunks = self._cap_split_chunks(
                 self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)
@@ -3910,7 +3930,6 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
                 handle.mixer = mixer
             except Exception as exc:
                 logger.warning("streaming TTS mixer attach failed: %s", exc)
-                mixer = None
                 handle.mixer = None
 
         if handle.mixer is None:
@@ -3952,11 +3971,12 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
             source.write_pcm(chunk, fmt)
         except Exception as exc:
             logger.debug("write_streaming_tts convert/write failed: %s", exc)
+            raise
 
     async def finish_streaming_tts(
         self, handle: StreamingTTSHandle, *, interrupted: bool = False,
     ) -> None:
-        await self._close_streaming_tts(handle, abort=False)
+        await self._close_streaming_tts(handle, abort=interrupted)
 
     async def abort_streaming_tts(
         self, handle: StreamingTTSHandle, error: Optional[str] = None,
@@ -4005,7 +4025,10 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
                     source.mark_finished()
                 should_wait = False
                 if mixer is not None:
-                    should_wait = True
+                    try:
+                        should_wait = bool(getattr(mixer, "speech_active", False))
+                    except Exception:
+                        should_wait = False
                 elif vc is not None:
                     try:
                         should_wait = bool(vc.is_playing())
@@ -4107,19 +4130,13 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
                         self._live_wm = {}
                     wm = self._live_wm.setdefault(guild_id, {})
                     deltas, completed = receiver.drain_for_live(wm)
-                    if deltas and not receiver._paused:
+                    allowed_deltas = self._filter_allowed_voice(guild_id, deltas, _vc_guild)
+                    if allowed_deltas and not receiver._paused:
                         try:
-                            await live.send_deltas(guild_id, deltas)
+                            await live.send_deltas(guild_id, allowed_deltas)
                         except Exception as e:
                             logger.warning("gemini-live send_deltas failed: %s", e)
-                    for user_id, pcm_data in completed:
-                        if not self._is_allowed_user(
-                            str(user_id),
-                            guild=_vc_guild,
-                            is_dm=False,
-                        ):
-                            continue
-                        self._reset_voice_timeout(guild_id)
+                    for user_id, pcm_data in self._filter_allowed_voice(guild_id, completed, _vc_guild):
                         try:
                             transcript = ""
                             try:
@@ -4139,15 +4156,7 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
                             )
                 else:
                     completed = receiver.check_silence()
-                    for user_id, pcm_data in completed:
-                        if not self._is_allowed_user(
-                            str(user_id),
-                            guild=_vc_guild,
-                            is_dm=False,
-                        ):
-                            continue
-                        # User speech is activity too; keeps active listeners connected.
-                        self._reset_voice_timeout(guild_id)
+                    for user_id, pcm_data in self._filter_allowed_voice(guild_id, completed, _vc_guild):
                         await self._process_voice_input(guild_id, user_id, pcm_data)
         except asyncio.CancelledError:
             pass
@@ -4264,6 +4273,16 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
             return bool(PairingStore().is_approved("discord", user_id))
         except Exception:
             return False
+
+    def _filter_allowed_voice(self, guild_id: int, utterances, guild) -> list:
+        """Keep utterances from allowed users and treat them as activity."""
+        kept = []
+        for user_id, pcm_data in utterances or []:
+            if not self._is_allowed_user(str(user_id), guild=guild, is_dm=False):
+                continue
+            self._reset_voice_timeout(guild_id)
+            kept.append((user_id, pcm_data))
+        return kept
 
     def _is_allowed_user(
         self, user_id: str, author=None, *, guild=None, is_dm: bool = False,
@@ -5606,12 +5625,20 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
                 exc,
             )
 
+    async def _stamp_auto_thread(self, thread: Any, thread_name: str, message: 'DiscordMessage') -> Any:
+        await self._invite_thread_author(thread, message)
+        try:
+            setattr(thread, "_hermes_auto_thread_initial_name", thread_name)
+        except Exception:
+            pass
+        return thread
+
     async def _auto_create_thread(self, message: 'DiscordMessage') -> Optional[Any]:
         """Create an auto-thread from a user message; returns the thread or ``None``.
-        Primary path and seed-message fallback each retry once after a short backoff (transient errors).
+        Primary path and seed-message fallback each retry once after a short backoff.
 
-        ``Cannot connect to host discord.com:443``) don't immediately burn through to the caller's failure
-        path (#20243).
+        Transient connect errors (e.g. ``Cannot connect to host discord.com:443``)
+        don't immediately burn through to the caller's failure path (#20243).
         """
         thread_name = self._derive_auto_thread_name(message.content or "")
         display_name = getattr(getattr(message, "author", None), "display_name", None) or "unknown user"
@@ -5623,12 +5650,7 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
                 thread = await message.create_thread(
                     name=thread_name, auto_archive_duration=10080
                 )
-                await self._invite_thread_author(thread, message)
-                try:
-                    setattr(thread, "_hermes_auto_thread_initial_name", thread_name)
-                except Exception:
-                    pass
-                return thread
+                return await self._stamp_auto_thread(thread, thread_name, message)
             except Exception as direct_error:
                 last_direct_error = direct_error
                 try:
@@ -5640,12 +5662,7 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
                         auto_archive_duration=10080,
                         reason=reason,
                     )
-                    await self._invite_thread_author(thread, message)
-                    try:
-                        setattr(thread, "_hermes_auto_thread_initial_name", thread_name)
-                    except Exception:
-                        pass
-                    return thread
+                    return await self._stamp_auto_thread(thread, thread_name, message)
                 except Exception as fallback_error:
                     last_fallback_error = fallback_error
                     if attempt == 0:
@@ -6567,7 +6584,9 @@ def _resolve_exec_approval_admin_gate(config_extra: Optional[dict]) -> Tuple[boo
 def _define_discord_view_classes() -> None:
     """Register Discord UI view classes as module globals.
     Called at module load and after a lazy install so the classes exist whenever DISCORD_AVAILABLE."""
-    global ExecApprovalView, SlashConfirmView, UpdatePromptView, ModelPickerView, ClarifyChoiceView, ChoicePickerView, InboxMailView, InboxMailEigenTijdModal
+    global ExecApprovalView, SlashConfirmView, UpdatePromptView
+    global ModelPickerView, ClarifyChoiceView, ChoicePickerView
+    global InboxMailView, InboxMailEigenTijdModal
 
     class _HermesView(discord.ui.View):
         """Shared plumbing for Hermes component views: allowlist auth, single-use
@@ -7146,10 +7165,6 @@ def _define_discord_view_classes() -> None:
             allowed_role_ids: Optional[set] = None,
             include_remind_menu: bool = False,
         ):
-            super().__init__(timeout=None)
-            self.payload = payload or {}
-            self.allowed_user_ids = allowed_user_ids
-            self.allowed_role_ids = allowed_role_ids or set()
             from datetime import datetime as _dt
             from zoneinfo import ZoneInfo
 
@@ -7159,6 +7174,11 @@ def _define_discord_view_classes() -> None:
                 build_remind_menu_options,
                 remind_menu_custom_id,
             )
+
+            super().__init__(timeout=None)
+            self.payload = payload or {}
+            self.allowed_user_ids = allowed_user_ids
+            self.allowed_role_ids = allowed_role_ids or set()
 
             style_map = {
                 1: discord.ButtonStyle.primary,
@@ -7173,7 +7193,6 @@ def _define_discord_view_classes() -> None:
                     style=style,
                     custom_id=spec["custom_id"],
                 )
-                button.callback = self._make_callback(spec["custom_id"])
                 self.add_item(button)
             if include_remind_menu:
                 gmail_id = str(self.payload.get("gmail_id") or "")
@@ -7198,23 +7217,12 @@ def _define_discord_view_classes() -> None:
                     custom_id=remind_menu_custom_id(gmail_id),
                     row=1,
                 )
-                select.callback = self._make_callback(remind_menu_custom_id(gmail_id))
                 self.add_item(select)
 
         def _check_auth(self, interaction: "discord.Interaction") -> bool:
             return _component_check_auth(
                 interaction, self.allowed_user_ids, self.allowed_role_ids,
             )
-
-        def _make_callback(self, custom_id: str):
-            async def _callback(interaction: "discord.Interaction"):
-                await _dispatch_inbox_mail_click(
-                    interaction,
-                    custom_id,
-                    self.allowed_user_ids,
-                    self.allowed_role_ids,
-                )
-            return _callback
 
     _modal_cls = getattr(discord.ui, "Modal", None)
     _text_input_cls = getattr(discord.ui, "TextInput", None)
@@ -7251,7 +7259,7 @@ def _maybe_inbox_mail_payload(message: str) -> Tuple[str, Optional[list], Option
 
         delivery = inbox_mail.prepare_delivery(message)
     except Exception:
-        logger.exception("inbox-mail knoppen: parse of state mislukt")
+        logger.exception("inbox-mail buttons: parse or state failed")
         return message, None, None
     components = delivery.get("components") or None
     content = delivery.get("content") or message
@@ -7317,20 +7325,20 @@ async def _edit_inbox_mail_with_remind_menu(
             include_remind_menu=True,
         )
     except Exception:
-        logger.exception("inbox-mail remind-menu view bouwen mislukt")
+        logger.exception("inbox-mail remind-menu view build failed")
     if response is not None and view is not None:
         try:
             await response.edit_message(view=view)
             return
         except Exception:
-            logger.debug("inbox-mail remind-menu edit mislukt", exc_info=True)
+            logger.debug("inbox-mail remind-menu edit failed", exc_info=True)
     text = str((result or {}).get("message_nl") or "Kies wanneer je herinnerd wilt worden.")
     if response is None:
         return
     try:
         await response.send_message(text, ephemeral=True)
     except Exception:
-        logger.exception("inbox-mail remind-menu antwoord mislukt")
+        logger.exception("inbox-mail remind-menu reply failed")
 
 
 async def _send_inbox_mail_eigen_modal(interaction, gmail_id: str) -> bool:
@@ -7342,25 +7350,77 @@ async def _send_inbox_mail_eigen_modal(interaction, gmail_id: str) -> bool:
         await response.send_modal(modal)
         return True
     except Exception:
-        logger.exception("inbox-mail eigen-tijd modal mislukt")
+        logger.exception("inbox-mail custom-time modal failed")
         return False
 
 
-# Sluis tegen dubbele dispatch. Eén klik-sleutel dekt alle antwoordpaden:
-# view-callback, on_interaction-listen, én een tweede INTERACTION_CREATE
-# met nieuw id (client-retry/dubbelvuur). Interaction-id alleen is te smal.
+# In-flight lock + post-success 30s seen (Discord retries). Send/archive
+# durability lives in inbox_mail consumed_codes (survives restart).
 _INBOX_MAIL_SEEN_INTERACTIONS: Dict[str, float] = {}
+_INBOX_MAIL_INFLIGHT: set = set()
 _INBOX_MAIL_INTERACTION_LOCK = threading.Lock()
 _INBOX_MAIL_CLICK_TTL_SECONDS = 30.0
+_GMAIL_KINDS = {"send_draft", "send", "reply", "archive"}
 
 
 def _inbox_mail_click_key(interaction, custom_id: str) -> str:
-    """Stabiel per knopklik, niet per Discord-interaction-id."""
+    """Stable per button click, not per Discord interaction id."""
     user = getattr(interaction, "user", None)
     user_id = str(getattr(user, "id", "") or "")
     message = getattr(interaction, "message", None)
     message_id = str(getattr(message, "id", "") or "")
     return f"{user_id}:{custom_id}:{message_id}"
+
+
+def _inbox_mail_fail_text() -> str:
+    try:
+        from plugins.platforms.discord.inbox_mail import CLICK_FAIL_NL
+        return CLICK_FAIL_NL
+    except Exception:
+        return "Dat is mislukt. Typ in #inbox wat je wilt."
+
+
+async def _ack_inbox_mail(interaction, text: str, *, ephemeral: bool = False, followup: bool = False) -> None:
+    if followup:
+        follow = getattr(interaction, "followup", None)
+        if follow is None:
+            return
+        try:
+            await follow.send(text)
+        except Exception:
+            logger.exception("inbox-mail followup failed")
+        return
+    response = getattr(interaction, "response", None)
+    if response is None:
+        return
+    try:
+        kwargs = {"ephemeral": True} if ephemeral else {}
+        await response.send_message(text, **kwargs)
+    except Exception:
+        logger.exception("inbox-mail ack failed")
+
+
+def _inbox_mail_action_kind(custom_id: str) -> str:
+    from plugins.platforms.discord.inbox_mail import (
+        EIGEN_VALUE,
+        OTHER_CODE,
+        REMIND_MENU_CODE,
+        _find_actie,
+        load_action_state,
+        parse_custom_id,
+    )
+
+    parsed = parse_custom_id(custom_id)
+    if not parsed:
+        return ""
+    gmail_id, code = parsed
+    if code in {OTHER_CODE, REMIND_MENU_CODE, EIGEN_VALUE}:
+        return code
+    payload = load_action_state(gmail_id)
+    if not payload:
+        return ""
+    actie = _find_actie(payload, code)
+    return str((actie or {}).get("kind") or "")
 
 
 async def _dispatch_inbox_mail_click(
@@ -7380,18 +7440,27 @@ async def _dispatch_inbox_mail_click(
             _INBOX_MAIL_SEEN_INTERACTIONS.pop(seen_id, None)
         if click_key in _INBOX_MAIL_SEEN_INTERACTIONS:
             return True
-        _INBOX_MAIL_SEEN_INTERACTIONS[click_key] = now_mono
+        if click_key in _INBOX_MAIL_INFLIGHT:
+            return True
+        _INBOX_MAIL_INFLIGHT.add(click_key)
     response = getattr(interaction, "response", None)
     is_done = getattr(response, "is_done", None)
     if callable(is_done) and is_done():
+        with _INBOX_MAIL_INTERACTION_LOCK:
+            _INBOX_MAIL_INFLIGHT.discard(click_key)
         return True
     if not _component_check_auth(interaction, allowed_user_ids, allowed_role_ids or set()):
+        with _INBOX_MAIL_INTERACTION_LOCK:
+            _INBOX_MAIL_INFLIGHT.discard(click_key)
         if response is not None:
             try:
                 await response.send_message("Je mag deze knop niet gebruiken.", ephemeral=True)
             except Exception:
-                logger.debug("inbox-mail auth-weiger kon niet bevestigd worden", exc_info=True)
+                logger.debug("inbox-mail auth reject could not be acked", exc_info=True)
         return True
+    used_followup = False
+    ok = False
+    text = "Ok."
     try:
         from plugins.platforms.discord.inbox_mail import (
             EIGEN_VALUE,
@@ -7406,18 +7475,21 @@ async def _dispatch_inbox_mail_click(
         data = getattr(interaction, "data", None)
         values = _inbox_mail_select_values(data)
         modal_text = _inbox_mail_modal_text(data)
+        kind = _inbox_mail_action_kind(custom_id)
+        if kind in _GMAIL_KINDS and response is not None:
+            try:
+                await response.defer()
+                used_followup = True
+            except Exception:
+                logger.debug("inbox-mail defer failed", exc_info=True)
 
         if code == REMIND_MENU_CODE:
             keuze = values[0] if values else ""
             if keuze == EIGEN_VALUE:
                 if await _send_inbox_mail_eigen_modal(interaction, gmail_id):
+                    ok = True
                     return True
-                text = "Dat is mislukt. Typ in #inbox wat je wilt."
-                if response is not None:
-                    try:
-                        await response.send_message(text, ephemeral=True)
-                    except Exception:
-                        logger.exception("inbox-mail eigen-tijd fallback-ack mislukt")
+                await _ack_inbox_mail(interaction, _inbox_mail_fail_text(), ephemeral=True)
                 return True
             result = await asyncio.to_thread(handle_remind_choice, gmail_id, keuze)
         elif code == EIGEN_VALUE:
@@ -7427,6 +7499,7 @@ async def _dispatch_inbox_mail_click(
         else:
             result = await asyncio.to_thread(handle_click, custom_id)
 
+        ok = bool((result or {}).get("ok"))
         if (result or {}).get("show_remind_menu"):
             await _edit_inbox_mail_with_remind_menu(
                 interaction, result, allowed_user_ids, allowed_role_ids
@@ -7434,19 +7507,25 @@ async def _dispatch_inbox_mail_click(
             return True
         text = str((result or {}).get("message_nl") or "Ok.")
     except Exception:
-        logger.exception("inbox-mail klik mislukt (%s)", custom_id)
-        text = "Dat is mislukt. Typ in #inbox wat je wilt."
+        logger.exception("inbox-mail click failed (%s)", custom_id)
+        text = _inbox_mail_fail_text()
+        ok = False
+    finally:
+        with _INBOX_MAIL_INTERACTION_LOCK:
+            _INBOX_MAIL_INFLIGHT.discard(click_key)
+            if ok:
+                _INBOX_MAIL_SEEN_INTERACTIONS[click_key] = time.monotonic()
     if response is None:
         return True
     try:
+        if used_followup:
+            await _ack_inbox_mail(interaction, text, followup=True)
+            return True
         if callable(is_done) and is_done():
             return True
         await response.send_message(text)
     except Exception:
-        # Geen followup.send: dat is een tweede zichtbaar kanaalbericht als
-        # send_message de POST al deed en daarna toch except gooit, of als
-        # een ander pad de interactie al ack'te (40060).
-        logger.exception("inbox-mail klik-antwoord mislukt")
+        logger.exception("inbox-mail click reply failed")
     return True
 
 

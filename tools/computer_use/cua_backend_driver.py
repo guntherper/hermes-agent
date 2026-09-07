@@ -108,7 +108,7 @@ def cua_driver_install_hint() -> str:
             f"Or run the upstream installer directly:\n{installer}\n"
             "Or run `hermes tools` and enable the Computer Use toolset to install it automatically.")
 
-def _mcp_args_with_overlay_flag(args: List[str], driver_cmd: str = _CUA_DRIVER_DEFAULT_CMD) -> List[str]:
+def _mcp_args_with_launch_flags(args: List[str], driver_cmd: str = _CUA_DRIVER_DEFAULT_CMD) -> List[str]:
     """Return *args* with ``--no-overlay`` / ``--experimental-history`` appended when configured and supported."""
     result = list(args)
     if _cb()._cua_no_overlay() and _cua_driver_supports_no_overlay(driver_cmd):
@@ -122,24 +122,25 @@ def _mcp_args_with_overlay_flag(args: List[str], driver_cmd: str = _CUA_DRIVER_D
         result.append("--experimental-history")
     return result
 
-@functools.lru_cache(maxsize=1)
+
+@functools.lru_cache(maxsize=8)
+def _cua_driver_help_text(driver_cmd: str) -> str:
+    """Cached ``<driver> --help`` stdout+stderr used by all launch-flag probes."""
+    try:
+        proc = _cb()._run_driver(driver_cmd, "--help", timeout=3.0)
+        return (proc.stdout or "") + (proc.stderr or "")
+    except Exception:
+        return ""
+
+
 def _cua_driver_supports_experimental_history(driver_cmd: str) -> bool:
     """True if the installed cua-driver recognises ``--experimental-history``."""
-    try:
-        proc = _cb()._run_driver(driver_cmd, "--help", timeout=3.0)
-        return "--experimental-history" in (proc.stdout or "") + (proc.stderr or "")
-    except Exception:
-        return False
+    return "--experimental-history" in _cua_driver_help_text(driver_cmd)
 
-@functools.lru_cache(maxsize=1)
+
 def _cua_driver_supports_no_overlay(driver_cmd: str) -> bool:
-    """True if ``<driver> --help`` mentions ``--no-overlay`` (probed once); older drivers reject unknown flags, which
-    would crash the MCP spawn."""
-    try:
-        proc = _cb()._run_driver(driver_cmd, "--help", timeout=3.0)
-        return "--no-overlay" in (proc.stdout or "") + (proc.stderr or "")
-    except Exception:
-        return False
+    """True if ``<driver> --help`` mentions ``--no-overlay``; older drivers reject unknown flags."""
+    return "--no-overlay" in _cua_driver_help_text(driver_cmd)
 
 def _resolve_mcp_invocation(driver_cmd: str, *, timeout: float = 6.0) -> Tuple[str, List[str]]:
     """``(command, args)`` that spawn cua-driver's stdio MCP server, asked of the driver itself via ``cua-driver
@@ -167,7 +168,7 @@ def _resolve_mcp_invocation(driver_cmd: str, *, timeout: float = 6.0) -> Tuple[s
     # not the system one.
     command = _wsl_windows_path_to_posix(command) if isinstance(command, str) and command else ""
     command = command if command and _has_path_separator(command) else driver_cmd
-    return command, _mcp_args_with_overlay_flag(args, driver_cmd=command)
+    return command, _mcp_args_with_launch_flags(args, driver_cmd=command)
 
 def _manifest_contract_reason(manifest: Optional[Dict[str, Any]]) -> str:
     """Why a parsed manifest fails the 0.20 contract, or ``""`` when it passes (version floor, MCP launch

@@ -317,7 +317,7 @@ def _is_xai_ws_http_reject(exc: BaseException) -> bool:
         return True
     if exc.__class__.__name__ in ("InvalidStatus", "InvalidStatusCode"):
         code = getattr(exc, "status_code", None)
-        if code == 400 or status == 400:
+        if code == 400:
             return True
     msg = str(exc)
     return "HTTP 400" in msg and "WebSocket" in msg
@@ -385,22 +385,17 @@ class XAIStreamer(StreamingTTSProvider):
             frames = list(self._http_pcm_frames(text))
         yield from _capped(iter(frames), "xAI streaming TTS")
 
-    def _http_pcm_frames(self, text: str) -> Iterator[bytes]:
-        """Whole-file HTTP TTS, but for one sentence, yielding PCM."""
-        import requests
-
+    def _xai_settings(self) -> dict:
         from tools.tts_tool_providers import (
             DEFAULT_XAI_BASE_URL,
             DEFAULT_XAI_LANGUAGE,
             DEFAULT_XAI_SAMPLE_RATE,
             DEFAULT_XAI_VOICE_ID,
         )
-        from tools.xai_http import hermes_xai_user_agent, resolve_xai_http_credentials
+        from tools.xai_http import resolve_xai_http_credentials
 
         creds = resolve_xai_http_credentials(prefer_api_key=True)
         api_key = str(creds.get("api_key") or "").strip()
-        if not api_key:
-            raise RuntimeError("No xAI credentials for streaming TTS")
         voice = (
             str(self.section.get("voice_id", DEFAULT_XAI_VOICE_ID)).strip()
             or DEFAULT_XAI_VOICE_ID
@@ -421,14 +416,33 @@ class XAIStreamer(StreamingTTSProvider):
                 or creds.get("base_url")
                 or DEFAULT_XAI_BASE_URL
             ).strip().rstrip("/")
+        return {
+            "api_key": api_key,
+            "creds": creds,
+            "voice": voice,
+            "language": language,
+            "sample_rate": sample_rate,
+            "base_url": base_url,
+        }
+
+    def _http_pcm_frames(self, text: str) -> Iterator[bytes]:
+        """Whole-file HTTP TTS, but for one sentence, yielding PCM."""
+        import requests
+
+        from tools.xai_http import hermes_xai_user_agent
+
+        settings = self._xai_settings()
+        api_key = settings["api_key"]
+        if not api_key:
+            raise RuntimeError("No xAI credentials for streaming TTS")
         payload = {
             "text": text,
-            "voice_id": voice,
-            "language": language,
-            "output_format": {"codec": "pcm", "sample_rate": sample_rate},
+            "voice_id": settings["voice"],
+            "language": settings["language"],
+            "output_format": {"codec": "pcm", "sample_rate": settings["sample_rate"]},
         }
         response = requests.post(
-            f"{base_url}/tts",
+            f"{settings['base_url']}/tts",
             headers={
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
@@ -471,29 +485,13 @@ class XAIStreamer(StreamingTTSProvider):
         import json as _json
         import websockets
 
-        from tools.tts_tool_providers import (
-            DEFAULT_XAI_LANGUAGE,
-            DEFAULT_XAI_SAMPLE_RATE,
-            DEFAULT_XAI_VOICE_ID,
-        )
-        from tools.xai_http import resolve_xai_http_credentials
-
-        creds = resolve_xai_http_credentials(prefer_api_key=True)
-        api_key = str(creds.get("api_key") or "").strip()
+        settings = self._xai_settings()
+        api_key = settings["api_key"]
         if not api_key:
             raise RuntimeError("No xAI credentials for streaming TTS")
-        voice = (
-            str(self.section.get("voice_id", DEFAULT_XAI_VOICE_ID)).strip()
-            or DEFAULT_XAI_VOICE_ID
-        )
-        language = (
-            str(self.section.get("language", DEFAULT_XAI_LANGUAGE)).strip()
-            or DEFAULT_XAI_LANGUAGE
-        )
-        sample_rate = int(
-            self.section.get("sample_rate", DEFAULT_XAI_SAMPLE_RATE)
-            or DEFAULT_XAI_SAMPLE_RATE
-        )
+        voice = settings["voice"]
+        language = settings["language"]
+        sample_rate = settings["sample_rate"]
         ws_url = self._ws_url(voice, language, sample_rate)
 
         # websockets 15: additional_headers is the handshake kwarg.
