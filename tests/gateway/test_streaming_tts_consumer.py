@@ -81,6 +81,7 @@ class FakeVoiceAdapter:
 
     async def finish_streaming_tts(self, handle, *, interrupted=False):
         self.finish_count += 1
+        self.finish_interrupted = interrupted
 
     async def abort_streaming_tts(self, handle, error=None):
         self.abort_count += 1
@@ -445,6 +446,46 @@ class TestConsumerLifecycle:
         _run_test(run)
 
 
+class TestOnDeltaNone:
+    """None-deltas are segment boundaries: they flush the chunker, never feed it as text."""
+
+    def test_on_delta_none_flushes_without_feeding_chunker(self):
+        loop = asyncio.new_event_loop()
+        try:
+            consumer = _make_consumer(FakeVoiceAdapter(), "chat1", loop, FakeStreamer())
+            fed = []
+            flushed = []
+
+            class _Probe:
+                def feed(self, delta):
+                    fed.append(delta)
+                    return []
+
+                def flush(self):
+                    flushed.append(True)
+                    return []
+
+            consumer._chunker = _Probe()
+            consumer.on_delta(None)
+            consumer.on_delta("")
+            consumer.on_delta("This is a complete spoken sentence. ")
+            # None is een segmentgrens: hij flusht en komt nooit als tekst binnen.
+            assert flushed == [True]
+            assert fed == ["", "This is a complete spoken sentence. "]
+        finally:
+            loop.close()
+
+    def test_on_delta_empty_does_not_enqueue(self):
+        loop = asyncio.new_event_loop()
+        try:
+            consumer = _make_consumer(FakeVoiceAdapter(), "chat1", loop, FakeStreamer())
+            consumer.on_delta("")
+            consumer.on_delta(None)
+            assert consumer._queue.empty()
+        finally:
+            loop.close()
+
+
 class TestStreamerFormatAndLooping:
     """Constructor wiring should derive format and keep provider I/O off-loop."""
 
@@ -532,6 +573,39 @@ class TestFallbackSafety:
             # Pre-audio failure: should NOT report completed (fall back)
             assert completed is False
             assert adapter.abort_count >= 1
+
+        _run_test(run)
+
+    def test_post_audio_clause_failure_continues_remaining_without_whole_file(self):
+        """After audible audio, a later clause failure must not dump whole-file
+        TTS and must not drop the remaining queued sentences.
+        """
+
+        class _FailOnlySecond(FakeStreamer):
+            def stream(self, text: str):
+                self._clause_count += 1
+                if self._clause_count == 2:
+                    raise RuntimeError("fake streamer failure on clause 2")
+                yield f"chunk-{self._clause_count}-0".encode()
+
+        async def run(loop):
+            adapter = FakeVoiceAdapter()
+            streamer = _FailOnlySecond(chunks_per_clause=1)
+            consumer = _make_consumer(adapter, "chat1", loop, streamer)
+
+            consumer.start()
+            consumer.on_delta("This is the first spoken sentence. ")
+            consumer.on_delta("This second sentence will fail hard. ")
+            consumer.on_delta("This third sentence must still play. ")
+            consumer.finish()
+
+            completed = await consumer.wait_complete(timeout=5.0)
+            assert completed is False
+            assert consumer.partial is True
+            assert consumer.suppress_whole_file is True
+            assert adapter.written_chunks == [b"chunk-1-0", b"chunk-3-0"]
+            assert adapter.abort_count == 0
+            assert adapter.finish_count == 1
 
         _run_test(run)
 
@@ -785,3 +859,26 @@ class TestGatewayOuterFinalisationNoNameError:
         # This is trivially true with a holder, but was NOT true when
         # the consumer was a run_sync local.
         _ = holder[0]
+
+
+class WriteFailAdapter(FakeVoiceAdapter):
+    async def write_streaming_tts(self, handle, chunk):
+        raise RuntimeError("disk full")
+
+
+class TestWriteFailureNotAudible:
+    def test_write_error_does_not_count_as_audible(self):
+        async def run(loop):
+            adapter = WriteFailAdapter()
+            streamer = FakeStreamer(chunks_per_clause=1)
+            consumer = _make_consumer(adapter, "chat1", loop, streamer)
+            consumer.start()
+            consumer.on_delta("This is a spoken sentence. ")
+            consumer.finish()
+            completed = await consumer.wait_complete(timeout=5.0)
+            assert completed is False
+            assert consumer.audible is False
+            assert consumer.suppress_whole_file is False
+            assert adapter.abort_count >= 1
+
+        _run_test(run)
