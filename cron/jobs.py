@@ -2599,12 +2599,18 @@ def claim_job_for_fire(
 
 
 def heartbeat_fire_claim(job_id: str, *, expected_owner: str) -> bool:
-    """Refresh an active ``fire_claim`` without extending another owner's lease: an execution may
-    outlive the TTL, and the owner check stops a stale runner from refreshing a recovered claim."""
+    """Refresh an active ``fire_claim`` without extending another owner's lease.
+
+    Does not take the per-job fire fence. That fence is held for the whole
+    external side effect (Discord delivery). The heartbeat runs on another
+    thread; waiting on the fence (30s) then failing closed booked finished
+    news runs as interrupted. The owner check in ``_refresh_claim`` still
+    refuses a stolen claim. Same lock pattern as ``heartbeat_run_claim``.
+    """
     def apply(jobs, _i, job):
         return _refresh_claim(jobs, job.get("fire_claim"), expected_owner)
 
-    return _under_fire_fence(job_id, lambda: _with_job(job_id, apply, False))
+    return _with_job(job_id, apply, False)
 
 
 # Completed one-shots are retained in jobs.json (final status stays inspectable) and pruned by
