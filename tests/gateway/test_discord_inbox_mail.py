@@ -1569,6 +1569,19 @@ def test_parse_eigen_ordinaal_weekdag(tmp_path, monkeypatch):
     assert due5.strftime("%Y-%m-%d %H:%M") == "2026-09-12 14:00"
 
 
+def test_parse_eigen_van_de_maand_is_deze_maand_niet_vandaag(tmp_path, monkeypatch):
+    """«van de maand» en «van deze maand» mogen niet terugvallen op vandaag 08:00."""
+    mod = _inbox_mod(tmp_path, monkeypatch)
+    now = datetime(2026, 10, 15, 7, 44, tzinfo=_BZ)
+    for tekst in ("laatste zaterdag van de maand", "laatste zaterdag van deze maand"):
+        due, fb = mod.parse_eigen_tijd(tekst, now)
+        assert fb is False, tekst
+        assert due.strftime("%Y-%m-%d %H:%M") == "2026-10-31 08:00", tekst
+    met_uur, fb_uur = mod.parse_eigen_tijd("laatste zaterdag van de maand 9u", now)
+    assert fb_uur is False
+    assert met_uur.strftime("%Y-%m-%d %H:%M") == "2026-10-31 09:00"
+
+
 def test_parse_eigen_ordinaal_bestaat_niet_gaat_volgende_maand(tmp_path, monkeypatch):
     mod = _inbox_mod(tmp_path, monkeypatch)
     now = datetime(2026, 9, 1, 9, 0, tzinfo=_BZ)

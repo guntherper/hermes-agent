@@ -722,7 +722,7 @@ def parse_eigen_tijd(text: str, now: datetime) -> Tuple[datetime, bool]:
         r"\d{1,2}\s*ste|de\s+laatste)\s+"
         r"(maandag|dinsdag|woensdag|donderdag|vrijdag|zaterdag|zondag|"
         r"ma|di|woe|wo|do|vr|za|zo)"
-        r"(?:\s+(?:van\s+|in\s+)?(volgende\s+)?maand)?"
+        r"(?:\s+(?:van\s+|in\s+)?(?:de\s+|deze\s+)?(volgende\s+)?maand)?"
         r"(?:\s+(?:om\s+)?(\d{1,2}\s*u(?:\d{2})?|\d{1,2}:\d{2}))?",
         raw,
     )
