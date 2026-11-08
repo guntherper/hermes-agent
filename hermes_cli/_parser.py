@@ -276,6 +276,12 @@ def _build_chat_parser(subparsers) -> argparse.ArgumentParser:
     add("--format", choices=["text", "stream-json"], default="text", dest="output_format", help=(
         "Output format for single-query mode (-q). 'text' prints the final response as plain text (default). "
         "'stream-json' emits newline-delimited JSON events (JSONL), implies --quiet, and cannot be combined with --tui."))
+    add("--await-async", nargs="?", const=15, default=None, type=int,
+        metavar="TIMEOUT_MINUTES", dest="await_async", help=(
+            "One-shot (-q) only: after the final answer, wait for in-flight "
+            "async subagents to finish and print their results before exit. "
+            "Optional timeout in minutes (default 15). Off when omitted. "
+            "Ignored in interactive mode."))
     add("--resume", "-r", metavar="SESSION_ID", default=SUPPRESS, help=(
         "Resume a previous session by ID (shown on exit), or 'latest' "
         "for the most recent session"))

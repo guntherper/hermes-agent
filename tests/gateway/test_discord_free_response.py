@@ -378,6 +378,7 @@ async def test_discord_free_response_channel_skips_auto_thread(adapter, monkeypa
 
 
 @pytest.mark.asyncio
+@pytest.mark.asyncio
 async def test_discord_free_response_auto_thread_opt_in(adapter, monkeypatch):
     """``free_response_auto_thread`` gives each top-level free-channel message its own thread."""
     monkeypatch.setenv("DISCORD_REQUIRE_MENTION", "true")
@@ -482,6 +483,87 @@ def test_discord_free_response_auto_thread_yaml_bridge(adapter, monkeypatch):
     assert os.environ["DISCORD_FREE_RESPONSE_AUTO_THREAD"] == "true"
     adapter.config.extra["free_response_auto_thread"] = True
     assert adapter._discord_free_response_auto_thread() is True
+
+
+@pytest.mark.asyncio
+async def test_discord_free_response_channel_mention_spawns_thread(adapter, monkeypatch):
+    """An explicit @mention in a free-response channel should still spawn a thread.
+
+    Free-response channels reply inline for casual chat, but a deliberate
+    @mention is the user starting a focused conversation — so it should
+    auto-create a thread just like a mention in a normal channel.
+    """
+    monkeypatch.setenv("DISCORD_REQUIRE_MENTION", "true")
+    monkeypatch.setenv("DISCORD_FREE_RESPONSE_CHANNELS", "789")
+    monkeypatch.delenv("DISCORD_AUTO_THREAD", raising=False)  # default true
+
+    adapter._auto_create_thread = AsyncMock(return_value=FakeThread(channel_id=999, parent=FakeTextChannel(channel_id=789)))
+
+    message = make_message(
+        channel=FakeTextChannel(channel_id=789),
+        content="<@999> start a thread on this",
+        mentions=[SimpleNamespace(id=999)],
+    )
+
+    await adapter._handle_message(message)
+
+    adapter._auto_create_thread.assert_awaited_once()
+    adapter.handle_message.assert_awaited_once()
+    event = adapter.handle_message.await_args.args[0]
+    assert event.text == "start a thread on this"  # mention stripped
+    assert event.source.chat_type == "thread"  # auto-thread created
+
+
+
+
+@pytest.mark.asyncio
+async def test_auto_create_thread_invites_author_and_sets_weekly_archive(adapter):
+    """Auto-threads archive after 7 days and the author is added as a member,
+    so the thread shows up in their sidebar immediately."""
+    thread = FakeThread(channel_id=999, parent=FakeTextChannel(channel_id=1))
+    thread.add_user = AsyncMock()
+
+    message = make_message(channel=FakeTextChannel(channel_id=1), content="hello thread")
+    message.create_thread = AsyncMock(return_value=thread)
+
+    result = await adapter._auto_create_thread(message)
+
+    assert result is thread
+    message.create_thread.assert_awaited_once()
+    assert message.create_thread.await_args.kwargs["auto_archive_duration"] == 10080
+    thread.add_user.assert_awaited_once()
+    assert thread.add_user.await_args.args[0].id == 42
+
+
+@pytest.mark.asyncio
+async def test_auto_create_thread_skips_invite_for_bot_author(adapter):
+    """When the bot itself authored the message, no member invite is needed."""
+    thread = FakeThread(channel_id=999, parent=FakeTextChannel(channel_id=1))
+    thread.add_user = AsyncMock()
+
+    message = make_message(channel=FakeTextChannel(channel_id=1), content="hello")
+    message.author = adapter._client.user  # the bot's own user
+    message.create_thread = AsyncMock(return_value=thread)
+
+    result = await adapter._auto_create_thread(message)
+
+    assert result is thread
+    thread.add_user.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_auto_create_thread_invite_failure_is_nonfatal(adapter):
+    """A failing add_user must not break thread creation."""
+    thread = FakeThread(channel_id=999, parent=FakeTextChannel(channel_id=1))
+    thread.add_user = AsyncMock(side_effect=RuntimeError("boom"))
+
+    message = make_message(channel=FakeTextChannel(channel_id=1), content="hello")
+    message.create_thread = AsyncMock(return_value=thread)
+
+    result = await adapter._auto_create_thread(message)
+
+    assert result is thread
+    thread.add_user.assert_awaited_once()
 
 
 @pytest.mark.asyncio

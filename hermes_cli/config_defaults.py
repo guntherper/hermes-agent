@@ -2575,6 +2575,10 @@ DEFAULT_CONFIG = {
         # closed unless signed with the official com.trycua.driver identity. Only for local driver
         # development from source.
         "allow_unsigned_driver": False,
+        # Admit cua-driver's encrypted local Computer History preview on
+        # each daemon launch (``--experimental-history``). Capture stays
+        # off until ``cua-driver history enable``. Default false.
+        "experimental_history": False,
     },
     # Egress credential-injection proxy (iron-proxy) for remote terminal sandboxes (Docker today):
     # the sandbox sees opaque tokens and iron-proxy swaps in real credentials at egress, so a

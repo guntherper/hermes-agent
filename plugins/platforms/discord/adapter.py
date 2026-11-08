@@ -312,6 +312,7 @@ from gateway.platforms.base import (
     cache_image_from_url, cache_image_from_bytes_async, cache_audio_from_url, cache_audio_from_bytes_async,
     cache_document_from_bytes_async, SUPPORTED_DOCUMENT_TYPES, _TEXT_INJECT_EXTENSIONS,
     _prefix_within_utf16_limit, utf16_len, validate_inbound_media_size,
+    AudioFormat, StreamingTTSHandle,
 )
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from tools.url_safety import is_safe_url
@@ -1081,33 +1082,75 @@ class VoiceReceiver:
             pass
         return 0
 
+    def _take_completed_locked(self, now: float) -> list:
+        """Return completed utterances. Caller must already hold ``self._lock``."""
+        completed = []
+        ssrc_user_map = dict(self._ssrc_to_user)
+        ssrc_list = list(self._buffers.keys())
+
+        for ssrc in ssrc_list:
+            last_time = self._last_packet_time.get(ssrc, now)
+            silence_duration = now - last_time
+            buf = self._buffers[ssrc]
+            # 48kHz, 16-bit, stereo = 192000 bytes/sec
+            buf_duration = len(buf) / (self.SAMPLE_RATE * self.CHANNELS * 2)
+
+            if silence_duration >= self.SILENCE_THRESHOLD and buf_duration >= self.MIN_SPEECH_DURATION:
+                user_id = ssrc_user_map.get(ssrc, 0)
+                if not user_id:
+                    # SSRC unmapped (SPEAKING missing after rejoin) — infer from channel.
+                    user_id = self._infer_user_for_ssrc(ssrc)
+                if user_id:
+                    completed.append((user_id, bytes(buf)))
+                self._buffers[ssrc] = bytearray()
+                self._last_packet_time.pop(ssrc, None)
+            elif silence_duration >= self.SILENCE_THRESHOLD * 2:
+                # Stale buffer with no valid user — discard
+                self._buffers.pop(ssrc, None)
+                self._last_packet_time.pop(ssrc, None)
+
+        return completed
+
     def check_silence(self) -> list:
         """Return list of (user_id, pcm_bytes) for completed utterances."""
         now = time.monotonic()
-        completed = []
+        with self._lock:
+            return self._take_completed_locked(now)
+
+    def drain_for_live(self, watermarks: dict) -> tuple:
+        """Return ``(deltas, completed)`` for the Gemini live-STT path.
+
+        Under the same lock: first new bytes since each SSRC watermark, then
+        completed utterances. Watermarks of completed SSRCs are reset to 0.
+
+        *deltas* / *completed* are lists of ``(user_id, pcm48)``.
+        """
+        now = time.monotonic()
+        deltas = []
+
         with self._lock:
             ssrc_user_map = dict(self._ssrc_to_user)
-            ssrc_list = list(self._buffers.keys())
-            for ssrc in ssrc_list:
-                last_time = self._last_packet_time.get(ssrc, now)
-                silence_duration = now - last_time
-                buf = self._buffers[ssrc]
-                # 48kHz, 16-bit, stereo = 192000 bytes/sec
-                buf_duration = len(buf) / (self.SAMPLE_RATE * self.CHANNELS * 2)
-                if silence_duration >= self.SILENCE_THRESHOLD and buf_duration >= self.MIN_SPEECH_DURATION:
+            for ssrc, buf in list(self._buffers.items()):
+                if not buf:
+                    continue
+                mark = watermarks.get(ssrc, 0)
+                if mark > len(buf):
+                    mark = 0
+                if len(buf) > mark:
                     user_id = ssrc_user_map.get(ssrc, 0)
                     if not user_id:
-                        # SSRC unmapped (SPEAKING missing after rejoin) — infer from channel.
                         user_id = self._infer_user_for_ssrc(ssrc)
+                        if user_id:
+                            ssrc_user_map[ssrc] = user_id
                     if user_id:
-                        completed.append((user_id, bytes(buf)))
-                    self._buffers[ssrc] = bytearray()
-                    self._last_packet_time.pop(ssrc, None)
-                elif silence_duration >= self.SILENCE_THRESHOLD * 2:
-                    # Stale buffer with no valid user — discard
-                    self._buffers.pop(ssrc, None)
-                    self._last_packet_time.pop(ssrc, None)
-        return completed
+                        deltas.append((user_id, bytes(buf[mark:])))
+                        watermarks[ssrc] = len(buf)
+            completed = self._take_completed_locked(now)
+            for ssrc in list(watermarks.keys()):
+                buf = self._buffers.get(ssrc)
+                if not buf:
+                    watermarks[ssrc] = 0
+            return deltas, completed
 
     def flush_pending(self) -> list:
         """Return buffered utterances that have not yet reached silence."""
@@ -1174,6 +1217,7 @@ from plugins.platforms.discord.adapter_authorization import DiscordAuthorization
 from plugins.platforms.discord.adapter_slash_auth import DiscordSlashAuthMixin
 from plugins.platforms.discord.adapter_thread_titles import DiscordThreadTitlesMixin, SemanticThreadRenames
 from plugins.platforms.discord.adapter_voice_info import DiscordVoiceInfoMixin
+from plugins.platforms.discord.adapter_component_auth import _component_check_auth
 
 
 class DiscordAdapter(DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThreadTitlesMixin, DiscordVoiceInfoMixin,
@@ -1232,6 +1276,10 @@ class DiscordAdapter(DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThread
         self._voice_listen_tasks: dict[int, asyncio.Task] = {}  # guild_id -> listen loop
         self._voice_input_callback: Optional[Callable] = None  # set by run.py
         self._on_voice_disconnect: Optional[Callable] = None  # set by run.py
+        # Lazy Gemini live-STT bridge (None until first listen tick / disabled).
+        self._gemini_live = None
+        self._gemini_live_checked = False
+        self._live_wm: Dict[int, dict] = {}  # guild_id -> {ssrc: byte_offset}
         # Voice-reply mode ("off"|"voice_only"|"all") per linked text-channel id (set by run.py) so
         # the inactivity timer keeps the bot in channel for /voice off, unlike /voice leave.
         self._voice_mode_getter: Optional[Callable] = None  # set by run.py
@@ -1510,6 +1558,14 @@ class DiscordAdapter(DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThread
             @self._client.event
             async def on_thread_update(before, after):
                 await adapter_self._on_platform_thread_update(before, after)
+
+            @self._client.event
+            async def on_raw_reaction_add(payload):
+                await adapter_self._on_platform_reaction_add(payload)
+
+            @self._client.listen("on_interaction")
+            async def on_inbox_mail_interaction(interaction):
+                await adapter_self._on_inbox_mail_interaction(interaction)
 
             @self._client.event
             async def on_voice_state_update(member, before, after):
@@ -1843,6 +1899,152 @@ class DiscordAdapter(DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThread
         def _extra(message, author):
             return {"author_id": str(getattr(author, "id", "") or "")[:128] or None}
         await self._emit_platform_event("message_deleted", lambda: self._message_event_parts(message, _extra))
+
+    _REACTION_EMOJI_TEXT = {
+        "thumbsup": "👍", "+1": "👍", "👍": "👍",
+        "thumbsdown": "👎", "-1": "👎", "👎": "👎",
+    }
+
+    async def _on_platform_reaction_add(self, payload) -> None:
+        """Normalize ``on_raw_reaction_add`` into a synthetic agent turn.
+
+        👍/👎 reactions on the bot's own messages are routed as a plain
+        text message (``reaction:added:<emoji>``) so the agent can treat
+        them as lightweight feedback ("meer/minder van dit"). Other emoji
+        fire only the observer hook. Mirrors the Slack adapter's
+        reaction-trigger flow (#45265).
+        """
+        try:
+            if self._client is None or self._client.user is None:
+                return
+            user_id = str(getattr(payload, "user_id", "") or "")
+            if not user_id or user_id == str(self._client.user.id):
+                return  # drop the bot's own lifecycle reactions
+
+            # Resolve emoji name (works for both unicode and custom emoji).
+            emoji = getattr(payload, "emoji", None)
+            name = str(getattr(emoji, "name", "") or "")
+            reaction_text = self._REACTION_EMOJI_TEXT.get(name)
+            if reaction_text is None and hasattr(emoji, "resolve_animated"):
+                # discord.PartialEmoji: str() gives :name: for customs.
+                reaction_text = self._REACTION_EMOJI_TEXT.get(str(emoji))
+            if reaction_text is None:
+                # Not a feedback emoji — observer only, then ignore.
+                reaction_handler = getattr(self, "_reaction_handler", None)
+                if reaction_handler is not None:
+                    try:
+                        await reaction_handler({
+                            "platform": "discord",
+                            "event_name": "reaction:added",
+                            "reaction": name,
+                            "user_id": user_id,
+                            "channel_id": str(getattr(payload, "channel_id", "") or ""),
+                            "message_ts": str(getattr(payload, "message_id", "") or ""),
+                            "raw_event": payload,
+                        })
+                    except Exception:
+                        logger.debug(
+                            "[%s] reaction hook forwarding failed", self.name,
+                            exc_info=True,
+                        )
+                return
+            action = "added"
+
+            channel_id = str(getattr(payload, "channel_id", "") or "")
+            message_id = str(getattr(payload, "message_id", "") or "")
+            guild_id = str(getattr(payload, "guild_id", "") or "") or None
+            if not channel_id or not message_id:
+                return
+
+            # Fire the gateway hook surface first (observer), like Slack does.
+            reaction_handler = getattr(self, "_reaction_handler", None)
+            if reaction_handler is not None:
+                try:
+                    await reaction_handler({
+                        "platform": "discord",
+                        "event_name": f"reaction:{action}",
+                        "reaction": name,
+                        "user_id": user_id,
+                        "channel_id": channel_id,
+                        "message_ts": message_id,
+                        "raw_event": payload,
+                    })
+                except Exception:
+                    logger.debug(
+                        "[%s] reaction hook forwarding failed", self.name,
+                        exc_info=True,
+                    )
+
+            # Verify the reacted-to message was sent by this bot so random
+            # 👍/👎 on other people's messages don't trigger turns.
+            target_author_ok = False
+            reacted_message = None
+            channel = self._client.get_channel(int(channel_id)) if channel_id.isdigit() else None
+            if channel is not None:
+                try:
+                    reacted_message = await channel.fetch_message(int(message_id))
+                    target_author_ok = (
+                        getattr(reacted_message, "author", None) == self._client.user
+                    )
+                except Exception as e:
+                    logger.debug(
+                        "[%s] reaction target lookup failed for %s: %s",
+                        self.name, message_id, e,
+                    )
+            if not target_author_ok:
+                return
+
+            thread_id, chat_for_source = None, channel_id
+            chan_obj = getattr(reacted_message, "channel", None) or channel
+            is_thread_chan = isinstance(chan_obj, getattr(discord, "Thread", ()))
+            if is_thread_chan:
+                thread_id = str(getattr(chan_obj, "id", "") or "")
+
+            # Authorization: reuse the allowed-user check with the reacting
+            # user's identity (fail closed).
+            member = getattr(payload, "member", None)
+            guild_obj = None
+            if guild_id and self._client is not None:
+                try:
+                    guild_obj = self._client.get_guild(int(guild_id))
+                except (TypeError, ValueError):
+                    guild_obj = None
+            if not self._is_allowed_user(user_id, member, guild=guild_obj, is_dm=False,
+                                         channel_ids={chat_for_source}):
+                return
+
+            source = self.build_source(
+                chat_id=chat_for_source,
+                chat_type="thread" if thread_id else "group",
+                user_id=user_id,
+                user_name=getattr(member, "display_name", None),
+                thread_id=thread_id,
+                guild_id=guild_id,
+                message_id=message_id,
+            )
+            event = MessageEvent(
+                text=f"reaction:{action}:{reaction_text}",
+                message_type=MessageType.TEXT,
+                source=source,
+                raw_message=reacted_message,
+                message_id=f"reaction-{message_id}-{name}-{user_id}",
+                timestamp=getattr(reacted_message, "created_at", None),
+            )
+            await self.handle_message(event)
+        except Exception:
+            logger.debug("[%s] reaction normalize error", self.name, exc_info=True)
+
+    async def _on_inbox_mail_interaction(self, interaction) -> None:
+        """Persistent click path for ```inbox-acties``` knoppen (cron REST + live)."""
+        custom_id = _inbox_mail_custom_id(interaction)
+        if not custom_id.startswith("inboxmail:"):
+            return
+        await _dispatch_inbox_mail_click(
+            interaction,
+            custom_id,
+            self._allowed_user_ids,
+            self._allowed_role_ids,
+        )
 
     async def _on_platform_thread_create(self, thread) -> None:
         """Normalize ``on_thread_create`` into event_type ``thread_created``."""
@@ -3241,19 +3443,37 @@ class DiscordAdapter(DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThread
             if self._is_forum_parent(channel):
                 result = await self._send_to_forum(channel, content)
                 return await self._record_response_async(reply_to, result, content, final_delivery, metadata)
+            # Inbox-mail triage: strip ```inbox-acties``` and attach persistent buttons.
+            inbox_view = None
+            if "inbox-acties" in (content or ""):
+                stripped, _components, payload = _maybe_inbox_mail_payload(content)
+                content = stripped
+                if payload:
+                    try:
+                        inbox_view = InboxMailView(
+                            payload,
+                            allowed_user_ids=self._allowed_user_ids,
+                            allowed_role_ids=self._allowed_role_ids,
+                        )
+                    except Exception:
+                        logger.exception("[%s] inbox-mail view build failed", self.name)
             formatted = self.format_message(content)
             chunks = self._cap_split_chunks(
                 self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)
             )
             message_ids = []
             reference = self._reply_reference_for_send(reply_to, channel)
+            last_chunk = len(chunks) - 1
             for i, chunk in enumerate(chunks):
                 if self._reply_to_mode == "all":
                     chunk_reference = reference
                 else:  # "first" (default) or "off"
                     chunk_reference = reference if i == 0 else None
+                send_kwargs = {"content": chunk, "reference": chunk_reference}
+                if inbox_view is not None and i == last_chunk:
+                    send_kwargs["view"] = inbox_view
                 try:
-                    msg = await channel.send(content=chunk, reference=chunk_reference)
+                    msg = await channel.send(**send_kwargs)
                 except Exception as e:
                     if chunk_reference is not None and self._is_reply_reference_rejected(e):
                         logger.warning(
@@ -3261,7 +3481,8 @@ class DiscordAdapter(DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThread
                             self.name, reply_to,
                         )
                         reference = None
-                        msg = await channel.send(content=chunk, reference=None)
+                        send_kwargs["reference"] = None
+                        msg = await channel.send(**send_kwargs)
                     else:
                         raise
                 message_ids.append(str(msg.id))
@@ -3796,6 +4017,19 @@ class DiscordAdapter(DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThread
             for user_id, pcm_data in pending_inputs:
                 if self._is_allowed_user(str(user_id), guild=guild, is_dm=False):
                     await self._process_voice_input(guild_id, user_id, pcm_data, captured_for)
+
+            bridge = getattr(self, "_gemini_live", None)
+            if bridge is not None:
+                closer = getattr(bridge, "close_guild", None)
+                if closer is not None:
+                    try:
+                        await closer(guild_id)
+                    except Exception:
+                        logger.debug("gemini-live close_guild failed", exc_info=True)
+            wm = getattr(self, "_live_wm", None)
+            if isinstance(wm, dict):
+                wm.pop(guild_id, None)
+
             # Tear down the mixer (stops the continuous outgoing stream).
             if getattr(self, "_voice_mixers", None) is not None:
                 self._voice_mixers.pop(guild_id, None)
@@ -3953,6 +4187,303 @@ class DiscordAdapter(DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThread
         vc = self._voice_clients.get(guild_id)
         return vc is not None and vc.is_connected()
 
+    def _cached_text_channel(self, chat_id: str):
+        """Return a cached Discord channel for ``chat_id``, or None.
+
+        Cache-only (no ``fetch_channel``): streaming-TTS support is checked
+        on the hot path and must not hit the REST API.
+        """
+        client = getattr(self, "_client", None)
+        if client is None:
+            return None
+        try:
+            cid = int(chat_id)
+        except (TypeError, ValueError):
+            return None
+        getter = getattr(client, "get_channel", None)
+        if not callable(getter):
+            return None
+        try:
+            return getter(cid)
+        except Exception:
+            return None
+
+    def _guild_id_for_voice_chat(self, chat_id: str) -> Optional[int]:
+        """Return the guild bound to this text chat for voice, or None.
+
+        Discord threads have their own channel id. ``/voice join`` stores the
+        parent (or the thread) in ``_voice_text_channels``, so a later turn
+        whose ``chat_id`` is the thread must still resolve to the same guild
+        VC — otherwise streaming TTS silently skips and only whole-file TTS
+        (which uses ``event.guild``) plays.
+        """
+        chat_id_s = str(chat_id)
+        for gid, text_ch_id in self._voice_text_channels.items():
+            if str(text_ch_id) == chat_id_s:
+                return gid
+
+        for gid, source in getattr(self, "_voice_sources", {}).items():
+            if not isinstance(source, dict):
+                continue
+            if chat_id_s in {
+                str(source.get("chat_id") or ""),
+                str(source.get("thread_id") or ""),
+                str(source.get("parent_chat_id") or ""),
+            }:
+                return gid
+
+        channel = self._cached_text_channel(chat_id_s)
+        if channel is None:
+            return None
+        parent_id = getattr(channel, "parent_id", None)
+        if parent_id is not None:
+            for gid, text_ch_id in self._voice_text_channels.items():
+                if str(text_ch_id) == str(parent_id):
+                    return gid
+        guild = getattr(channel, "guild", None)
+        if guild is None:
+            return None
+        try:
+            gid = int(guild.id)
+        except (TypeError, ValueError):
+            return None
+        if gid in self._voice_text_channels or gid in self._voice_clients:
+            return gid
+        return None
+
+    def supports_streaming_tts(self, chat_id: str, audio_format: AudioFormat) -> bool:
+        """True only while a voice client is connected for this chat's guild."""
+        gid = self._guild_id_for_voice_chat(chat_id)
+        if gid is None:
+            return False
+        return self.is_in_voice_channel(gid)
+
+    async def begin_streaming_tts(
+        self,
+        chat_id: str,
+        audio_format: AudioFormat,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> Optional[StreamingTTSHandle]:
+        """Open PCM playback in the linked voice channel, or decline."""
+        gid = self._guild_id_for_voice_chat(chat_id)
+        if gid is None:
+            return None
+        vc = self._voice_clients.get(gid)
+        if not vc or not vc.is_connected():
+            return None
+
+        try:
+            from .streaming_pcm import DiscordStreamingTTSHandle, StreamingPCMSource
+        except ImportError:
+            from streaming_pcm import DiscordStreamingTTSHandle, StreamingPCMSource
+
+        source = StreamingPCMSource()
+        receiver = self._voice_receivers.get(gid)
+        if receiver is not None:
+            try:
+                receiver.pause()
+            except Exception:
+                receiver._paused = True
+
+        self._cancel_voice_timeout(gid)
+
+        handle = DiscordStreamingTTSHandle(
+            chat_id=chat_id,
+            audio_format=audio_format,
+            guild_id=gid,
+            source=source,
+            voice_client=vc,
+            receiver=receiver,
+        )
+
+        lead = b""
+        try:
+            lead = self._lead_silence_bytes()
+        except Exception:
+            lead = b""
+        if lead:
+            source.write(lead)
+
+        mixer = None
+        mixers = getattr(self, "_voice_mixers", None)
+        if mixers:
+            mixer = mixers.get(gid)
+        if mixer is not None:
+            try:
+                gain = float((getattr(self, "_voice_fx_cfg", None) or {}).get("speech_gain", 1.0))
+                mixer.play_speech_source(source, gain=gain)
+                handle.mixer = mixer
+            except Exception as exc:
+                logger.warning("streaming TTS mixer attach failed: %s", exc)
+                handle.mixer = None
+
+        if handle.mixer is None:
+            try:
+                wait_start = time.monotonic()
+                while vc.is_playing():
+                    if time.monotonic() - wait_start > 2.0:
+                        vc.stop()
+                        break
+                    await asyncio.sleep(0.05)
+
+                def _after(error):
+                    if error:
+                        logger.error("streaming TTS playback error: %s", error)
+
+                vc.play(source, after=_after)
+            except Exception as exc:
+                logger.warning("streaming TTS vc.play failed: %s", exc)
+                if receiver is not None:
+                    try:
+                        receiver.resume()
+                    except Exception:
+                        receiver._paused = False
+                self._reset_voice_timeout(gid)
+                return None
+
+        return handle
+
+    async def write_streaming_tts(self, handle: StreamingTTSHandle, chunk: bytes) -> None:
+        if handle is None or handle.aborted or getattr(handle, "closed", False):
+            return
+        source = getattr(handle, "source", None)
+        if source is None or getattr(source, "aborted", False):
+            return
+        if not chunk:
+            return
+        fmt = getattr(handle, "audio_format", None) or AudioFormat()
+        try:
+            source.write_pcm(chunk, fmt)
+        except Exception as exc:
+            logger.debug("write_streaming_tts convert/write failed: %s", exc)
+            raise
+
+    async def finish_streaming_tts(
+        self, handle: StreamingTTSHandle, *, interrupted: bool = False,
+    ) -> None:
+        await self._close_streaming_tts(handle, abort=interrupted)
+
+    async def abort_streaming_tts(
+        self, handle: StreamingTTSHandle, error: Optional[str] = None,
+    ) -> None:
+        await self._close_streaming_tts(handle, abort=True, error=error)
+
+    async def _close_streaming_tts(
+        self,
+        handle: Optional[StreamingTTSHandle],
+        *,
+        abort: bool,
+        error: Optional[str] = None,
+    ) -> None:
+        if handle is None:
+            return
+        already_closed = bool(getattr(handle, "closed", False))
+        if already_closed and not abort:
+            return
+        if abort and handle.aborted and already_closed:
+            return
+
+        handle.closed = True  # type: ignore[attr-defined]
+        source = getattr(handle, "source", None)
+        vc = getattr(handle, "voice_client", None)
+        mixer = getattr(handle, "mixer", None)
+        gid = getattr(handle, "guild_id", None)
+
+        try:
+            if abort:
+                handle.aborted = True
+                if source is not None:
+                    source.abort()
+                if mixer is not None:
+                    try:
+                        mixer.stop_speech()
+                    except Exception:
+                        pass
+                elif vc is not None:
+                    try:
+                        if vc.is_playing():
+                            vc.stop()
+                    except Exception:
+                        pass
+            else:
+                if source is not None:
+                    source.mark_finished()
+                should_wait = False
+                if mixer is not None:
+                    try:
+                        should_wait = bool(getattr(mixer, "speech_active", False))
+                    except Exception:
+                        should_wait = False
+                elif vc is not None:
+                    try:
+                        should_wait = bool(vc.is_playing())
+                    except Exception:
+                        should_wait = False
+                if should_wait and source is not None:
+                    timeout = 30.0
+                    try:
+                        timeout = min(float(self._playback_timeout_limit()), 60.0)
+                    except Exception:
+                        pass
+                    await asyncio.to_thread(source.wait_drained, timeout)
+        finally:
+            receiver = getattr(handle, "receiver", None)
+            if receiver is not None:
+                try:
+                    receiver.resume()
+                except Exception:
+                    try:
+                        receiver._paused = False
+                    except Exception:
+                        pass
+            if gid is not None:
+                try:
+                    self._reset_voice_timeout(gid)
+                except Exception:
+                    pass
+
+    def get_voice_channel_info(self, guild_id: int) -> Optional[Dict[str, Any]]:
+        """Return voice channel info (name, members, count, speaking user IDs) or None if not connected."""
+        vc = self._voice_clients.get(guild_id)
+        if not vc or not vc.is_connected():
+            return None
+        channel = vc.channel
+        if not channel:
+            return None
+        members_info = []
+        bot_user = self._client.user if self._client else None
+        for m in channel.members:
+            if bot_user and m.id == bot_user.id:
+                continue  # skip the bot itself
+            members_info.append({"user_id": m.id, "display_name": m.display_name, "is_bot": m.bot})
+        speaking_user_ids: set = set()
+        receiver = self._voice_receivers.get(guild_id)
+        if receiver:
+            now = time.monotonic()
+            with receiver._lock:
+                for ssrc, last_t in receiver._last_packet_time.items():
+                    if now - last_t < 2.0:
+                        uid = receiver._ssrc_to_user.get(ssrc)
+                        if uid:
+                            speaking_user_ids.add(uid)
+        for info in members_info:
+            info["is_speaking"] = info["user_id"] in speaking_user_ids
+        return {
+            "channel_name": channel.name, "member_count": len(members_info),
+            "members": members_info, "speaking_count": len(speaking_user_ids),
+        }
+
+    def get_voice_channel_context(self, guild_id: int) -> str:
+        """Return a human-readable voice channel context string for prompt injection."""
+        info = self.get_voice_channel_info(guild_id)
+        if not info:
+            return ""
+        parts = [f"[Voice channel: #{info['channel_name']} — {info['member_count']} participant(s)]"]
+        for m in info["members"]:
+            status = " (speaking)" if m["is_speaking"] else ""
+            parts.append(f"  - {m['display_name']}{status}")
+        return "\n".join(parts)
+
     # --- Voice listening (Phase 2) ---
 
     # UDP keepalive interval; Discord drops the UDP route after ~60s of silence.
@@ -3983,24 +4514,107 @@ class DiscordAdapter(DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThread
                             vc._connection.send_packet(b'\xf8\xff\xfe')
                     except Exception:
                         pass
-                completed = receiver.check_silence()
-                # Each utterance keeps the binding it was collected under, not one set during an earlier STT.
                 captured_for = self._voice_text_channels.get(guild_id)
-                # Pass guild so role checks stay guild-scoped.
                 _vc_guild = self._client.get_guild(guild_id) if self._client is not None else None
-                for user_id, pcm_data in completed:
-                    if not self._is_allowed_user(str(user_id), guild=_vc_guild, is_dm=False):
-                        continue
-                    # User speech is activity too; keeps active listeners connected.
-                    self._reset_voice_timeout(guild_id)
-                    await self._process_voice_input(guild_id, user_id, pcm_data, captured_for)
+                live = self._get_gemini_live()
+                if live is not None:
+                    if getattr(self, "_live_wm", None) is None:
+                        self._live_wm = {}
+                    wm = self._live_wm.setdefault(guild_id, {})
+                    deltas, completed = receiver.drain_for_live(wm)
+                    allowed_deltas = self._filter_allowed_voice(guild_id, deltas, _vc_guild)
+                    if allowed_deltas and not receiver._paused:
+                        try:
+                            await live.send_deltas(guild_id, allowed_deltas)
+                        except Exception as e:
+                            logger.warning("gemini-live send_deltas failed: %s", e)
+                    for user_id, pcm_data in self._filter_allowed_voice(guild_id, completed, _vc_guild):
+                        try:
+                            transcript = ""
+                            try:
+                                transcript = (await live.finalize(guild_id, user_id) or "").strip()
+                            except Exception as e:
+                                logger.warning("gemini-live finalize failed: %s", e)
+                            if transcript:
+                                if getattr(self, "_voice_text_channels", {}).get(guild_id) != captured_for:
+                                    logger.info(
+                                        "Dropping voice input from user %d: binding moved during transcription",
+                                        user_id,
+                                    )
+                                    continue
+                                await self._emit_voice_transcript(guild_id, user_id, transcript)
+                            else:
+                                logger.warning("gemini-live: empty finalize, falling back to file STT")
+                                await self._process_voice_input(guild_id, user_id, pcm_data, captured_for)
+                        except Exception as e:
+                            logger.warning("Voice input processing failed: %s", e, exc_info=True)
+                else:
+                    completed = receiver.check_silence()
+                    for user_id, pcm_data in self._filter_allowed_voice(guild_id, completed, _vc_guild):
+                        await self._process_voice_input(guild_id, user_id, pcm_data, captured_for)
         except asyncio.CancelledError:
             pass
         except Exception as e:
             logger.error("Voice listen loop error: %s", e, exc_info=True)
 
+    def _load_gemini_live_helper(self):
+        """Load the live STT helper via importlib (outside the repo)."""
+        import importlib.util
+
+        from hermes_constants import get_hermes_home
+
+        home = get_hermes_home()
+        path = home / "scripts" / "gemini_live_stt.py"
+        if not path.is_file() and home.parent.name == "profiles":
+            path = home.parent.parent / "scripts" / "gemini_live_stt.py"
+        spec = importlib.util.spec_from_file_location("gemini_live_stt", path)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def _get_gemini_live(self):
+        """Lazy-build the live STT bridge when stt.discord_live is on."""
+        if getattr(self, "_gemini_live_checked", False):
+            return getattr(self, "_gemini_live", None)
+        self._gemini_live_checked = True
+        self._gemini_live = None
+        try:
+            mod = self._load_gemini_live_helper()
+            if mod is None:
+                logger.info("gemini-live: off (helper not loaded)")
+                return None
+            if not mod.discord_live_stt_enabled():
+                logger.info("gemini-live: off (stt.discord_live is off)")
+                return None
+            self._gemini_live = mod.try_build_bridge()
+            if self._gemini_live is None:
+                logger.info("gemini-live: off (bridge not built)")
+            else:
+                logger.info("gemini-live: on (bridge ready)")
+        except Exception as e:
+            logger.warning("gemini-live helper load failed: %s", e)
+            self._gemini_live = None
+        return self._gemini_live
+
+    async def _emit_voice_transcript(self, guild_id: int, user_id: int, transcript: str):
+        """Post-STT callback + whisper-hallucination filter."""
+        from tools.voice_mode_transcript import is_whisper_hallucination
+
+        transcript = (transcript or "").strip()
+        if not transcript or is_whisper_hallucination(transcript):
+            return
+        logger.info("Voice input from user %d: %s", user_id, transcript[:100])
+        if self._voice_input_callback:
+            await self._voice_input_callback(
+                guild_id=guild_id,
+                user_id=user_id,
+                transcript=transcript,
+            )
+
     async def _process_voice_input(self, guild_id: int, user_id: int, pcm_data: bytes, captured_for: int | None):
-        """Convert PCM -> WAV -> STT -> callback; dropped if the binding moved off *captured_for* during STT."""
+        """Convert PCM to WAV to STT; dropped if the binding moved during STT."""
         from tools.voice_mode_transcript import is_whisper_hallucination
         tmp_f = tempfile.NamedTemporaryFile(suffix=".wav", prefix="vc_listen_", delete=False)
         wav_path = tmp_f.name
@@ -4023,7 +4637,6 @@ class DiscordAdapter(DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThread
                     guild_id=guild_id, user_id=user_id, transcript=transcript,
                 )
         except Exception as e:
-            # Surface ffmpeg's captured stderr from CalledProcessError, else log just says "exit status N".
             _ff_err = getattr(e, "stderr", None)
             if _ff_err:
                 if isinstance(_ff_err, bytes):
@@ -4061,6 +4674,16 @@ class DiscordAdapter(DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThread
             return bool(PairingStore().is_approved("discord", user_id))
         except Exception:
             return False
+
+    def _filter_allowed_voice(self, guild_id: int, utterances, guild) -> list:
+        """Keep utterances from allowed users and treat them as activity."""
+        kept = []
+        for user_id, pcm_data in utterances or []:
+            if not self._is_allowed_user(str(user_id), guild=guild, is_dm=False):
+                continue
+            self._reset_voice_timeout(guild_id)
+            kept.append((user_id, pcm_data))
+        return kept
 
     def _is_allowed_user(
         self, user_id: str, author=None, *, guild=None, is_dm: bool = False,
@@ -4981,6 +5604,10 @@ class DiscordAdapter(DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThread
         """This adapter's DISCORD_NO_THREAD_CHANNELS list (per-profile)."""
         return self._gate_csv_set(self._gate_raw("no_thread_channels", "DISCORD_NO_THREAD_CHANNELS"))
 
+    def _get_auto_thread_channels(self) -> set:
+        """This adapter's DISCORD_AUTO_THREAD_CHANNELS list (per-profile)."""
+        return self._gate_csv_set(self._gate_raw("auto_thread_channels", "DISCORD_AUTO_THREAD_CHANNELS"))
+
     def _get_allowed_users(self) -> set:
         """This adapter's DISCORD_ALLOWED_USERS entries (per-profile, cleaned)."""
         raw = self._gate_raw("allow_from", "DISCORD_ALLOWED_USERS")
@@ -5431,12 +6058,54 @@ class DiscordAdapter(DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThread
             pass
         return thread
 
+    async def _invite_thread_author(self, thread: Any, message: 'DiscordMessage') -> None:
+        """Add the message author as a thread member (best effort).
+
+        Threads created via the API (by the bot) do not surface in the
+        author's sidebar until they join. Adding them right after creation
+        makes the auto-thread visible in their channel list from day one.
+        Never raises — a failure here must not fail thread creation.
+        """
+        try:
+            author = getattr(message, "author", None)
+            author_id = getattr(author, "id", None)
+            if not author_id:
+                return
+            # The bot's own client user doesn't need an invite (it created
+            # the thread and is always a member).
+            if self._client and getattr(self._client.user, "id", None) == author_id:
+                return
+            add_user = getattr(thread, "add_user", None)
+            if add_user is None:
+                return
+            await add_user(author)
+            logger.info(
+                "[%s] Auto-thread %s: added author %s as member",
+                self.name,
+                getattr(thread, "id", "?"),
+                author_id,
+            )
+        except Exception as exc:
+            logger.debug(
+                "[%s] Could not add author as thread member (non-fatal): %s",
+                self.name,
+                exc,
+            )
+
+    async def _stamp_auto_thread(self, thread: Any, thread_name: str, message: 'DiscordMessage') -> Any:
+        await self._invite_thread_author(thread, message)
+        try:
+            setattr(thread, "_hermes_auto_thread_initial_name", thread_name)
+        except Exception:
+            pass
+        return thread
+
     async def _auto_create_thread(self, message: DiscordMessage) -> Optional[Any]:
         """Create an auto-thread from a user message; returns the thread or ``None``.
-        Primary path and seed-message fallback each retry once after a short backoff (transient errors).
+        Primary path and seed-message fallback each retry once after a short backoff.
 
-        ``Cannot connect to host discord.com:443``) don't immediately burn through to the caller's failure
-        path (#20243).
+        Transient connect errors (e.g. ``Cannot connect to host discord.com:443``)
+        don't immediately burn through to the caller's failure path (#20243).
         """
         thread_name = self._derive_auto_thread_name(message.content or "")
         display_name = getattr(getattr(message, "author", None), "display_name", None) or "unknown user"
@@ -5445,14 +6114,18 @@ class DiscordAdapter(DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThread
         last_fallback_error: Exception | None = None
         for attempt in range(2):
             try:
-                thread = await message.create_thread(name=thread_name, auto_archive_duration=1440)
-                return self._stamp_auto_thread_name(thread, thread_name)
+                thread = await message.create_thread(
+                    name=thread_name, auto_archive_duration=10080
+                )
+                return await self._stamp_auto_thread(thread, thread_name, message)
             except Exception as direct_error:
                 last_direct_error = direct_error
                 try:
                     seed_msg = await message.channel.send(t("platform.discord.thread.seed_message", name=thread_name))
-                    thread = await seed_msg.create_thread(name=thread_name, auto_archive_duration=1440, reason=reason)
-                    return self._stamp_auto_thread_name(thread, thread_name)
+                    thread = await seed_msg.create_thread(
+                        name=thread_name, auto_archive_duration=10080, reason=reason,
+                    )
+                    return await self._stamp_auto_thread(thread, thread_name, message)
                 except Exception as fallback_error:
                     last_fallback_error = fallback_error
                     if attempt == 0:
@@ -6146,9 +6819,18 @@ class DiscordAdapter(DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThread
         auto_threaded_channel = None
         if not is_thread and not isinstance(message.channel, discord.DMChannel):
             no_thread_channels = self._get_no_thread_channels()
-            # Voice-linked and reply exclusions live in the auto-thread gate below, not in skip_thread.
+            # auto_thread_channels force-threads listed free-response
+            # channels for human authors. no_thread_channels always wins.
+            force_thread = bool(
+                channel_keys & self._get_auto_thread_channels()
+            ) and not getattr(message.author, "bot", False)
+            # Free-response channels reply inline unless the user @mentions,
+            # the channel is force-threaded, or free_response_auto_thread is on.
             skip_thread = bool(channel_keys & no_thread_channels) or (
-                is_free_channel and not self._discord_free_response_auto_thread()
+                is_free_channel
+                and not mention_prefix
+                and not force_thread
+                and not self._discord_free_response_auto_thread()
             )
             auto_thread = self._extra_or_env_flag("auto_thread", "DISCORD_AUTO_THREAD", "true", truthy=True)
             is_reply_message = getattr(message, "type", None) == discord.MessageType.reply
@@ -6314,7 +6996,9 @@ class DiscordAdapter(DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThread
 def _define_discord_view_classes() -> None:
     """Register Discord UI view classes as module globals.
     Called at module load and after a lazy install so the classes exist whenever DISCORD_AVAILABLE."""
-    global ExecApprovalView, SlashConfirmView, UpdatePromptView, ModelPickerView, ClarifyChoiceView, ChoicePickerView
+    global ExecApprovalView, SlashConfirmView, UpdatePromptView
+    global ModelPickerView, ClarifyChoiceView, ChoicePickerView
+    global InboxMailView, InboxMailEigenTijdModal
 
     class _HermesView(discord.ui.View):
         """Shared plumbing for Hermes component views: allowlist auth, single-use
@@ -6861,8 +7545,385 @@ def _define_discord_view_classes() -> None:
                 interaction, discord.Color.blue(),
                 t("platform.discord.prompt.awaiting_typed", user=display_name), log_edit_failure=False)
 
+    class InboxMailView(discord.ui.View):
+        """Persistente knoppen voor Gmail-triage in #inbox.
+
+        timeout=None zodat de knoppen een gateway-herstart overleven.
+        Labels komen uit het actieblok van déze mail, geen vaste set.
+        Auth via ``_component_check_auth``.
+        """
+
+        def __init__(
+            self,
+            payload,
+            allowed_user_ids: set,
+            allowed_role_ids: Optional[set] = None,
+            include_remind_menu: bool = False,
+        ):
+            from datetime import datetime as _dt
+            from zoneinfo import ZoneInfo
+
+            from plugins.platforms.discord.inbox_mail import (
+                REMIND_MENU_PLACEHOLDER,
+                build_button_specs,
+                build_remind_menu_options,
+                remind_menu_custom_id,
+            )
+
+            super().__init__(timeout=None)
+            self.payload = payload or {}
+            self.allowed_user_ids = allowed_user_ids
+            self.allowed_role_ids = allowed_role_ids or set()
+
+            style_map = {
+                1: discord.ButtonStyle.primary,
+                2: discord.ButtonStyle.secondary,
+                3: discord.ButtonStyle.success,
+                4: discord.ButtonStyle.danger,
+            }
+            for spec in build_button_specs(self.payload):
+                style = style_map.get(int(spec.get("style") or 2), discord.ButtonStyle.secondary)
+                button = discord.ui.Button(
+                    label=spec["label"],
+                    style=style,
+                    custom_id=spec["custom_id"],
+                )
+                self.add_item(button)
+            if include_remind_menu:
+                gmail_id = str(self.payload.get("gmail_id") or "")
+                select_options = []
+                for opt in build_remind_menu_options(_dt.now(ZoneInfo("Europe/Brussels"))):
+                    select_options.append(
+                        discord.SelectOption(
+                            label=_truncate_discord_component_text(
+                                str(opt.get("label") or ""),
+                                _DISCORD_SELECT_FIELD_LIMIT,
+                            ),
+                            value=_truncate_discord_component_text(
+                                str(opt.get("value") or ""),
+                                _DISCORD_SELECT_FIELD_LIMIT,
+                            ),
+                            # Nooit default: een al gekozen optie vuurt geen klik.
+                        )
+                    )
+                select = discord.ui.Select(
+                    placeholder=REMIND_MENU_PLACEHOLDER,
+                    options=select_options[:_DISCORD_SELECT_MAX_OPTIONS],
+                    custom_id=remind_menu_custom_id(gmail_id),
+                    row=1,
+                )
+                self.add_item(select)
+
+        def _check_auth(self, interaction: "discord.Interaction") -> bool:
+            from plugins.platforms.discord.adapter_component_auth import _component_check_auth
+            return _component_check_auth(
+                interaction, self.allowed_user_ids, self.allowed_role_ids,
+            )
+
+    _modal_cls = getattr(discord.ui, "Modal", None)
+    _text_input_cls = getattr(discord.ui, "TextInput", None)
+    if _modal_cls is not None and _text_input_cls is not None:
+        class InboxMailEigenTijdModal(_modal_cls, title="Eigen tijd"):
+            """Invoerveld voor een vrije herinneringstijd. custom_id start met inboxmail:."""
+
+            tijd = _text_input_cls(
+                label="Wanneer?",
+                placeholder="over een halfuur, vrijdag 9u, 20:45",
+                custom_id="tijd",
+                required=True,
+                max_length=80,
+            )
+
+            def __init__(self, gmail_id: str):
+                from plugins.platforms.discord.inbox_mail import EIGEN_VALUE, custom_id_for
+
+                super().__init__(custom_id=custom_id_for(gmail_id, EIGEN_VALUE), timeout=300)
+    else:  # pragma: no cover
+        InboxMailEigenTijdModal = None  # type: ignore
+
 if DISCORD_AVAILABLE:
     _define_discord_view_classes()
+
+
+# ── Inbox-mail helpers (```inbox-acties``` triageknoppen) ─────────────────────
+def _maybe_inbox_mail_payload(message: str) -> Tuple[str, Optional[list], Optional[dict]]:
+    """Strip ```inbox-acties``` and return Discord button rows, if present."""
+    if not message or "inbox-acties" not in message:
+        return message, None, None
+    try:
+        from plugins.platforms.discord import inbox_mail
+
+        delivery = inbox_mail.prepare_delivery(message)
+    except Exception:
+        logger.exception("inbox-mail buttons: parse or state failed")
+        return message, None, None
+    components = delivery.get("components") or None
+    content = delivery.get("content") or message
+    return content, components, delivery.get("payload")
+
+
+def _inbox_mail_custom_id(interaction) -> str:
+    data = getattr(interaction, "data", None)
+    if isinstance(data, dict):
+        return str(data.get("custom_id") or "")
+    custom_id = getattr(data, "custom_id", None) if data is not None else None
+    if custom_id:
+        return str(custom_id)
+    return str(getattr(interaction, "custom_id", "") or "")
+
+
+def _inbox_mail_select_values(data) -> list:
+    if isinstance(data, dict):
+        vals = data.get("values") or []
+        return [str(v) for v in vals]
+    vals = getattr(data, "values", None) if data is not None else None
+    if vals:
+        return [str(v) for v in vals]
+    return []
+
+
+def _inbox_mail_modal_text(data, field: str = "tijd") -> str:
+    rows = []
+    if isinstance(data, dict):
+        rows = data.get("components") or []
+    elif data is not None:
+        rows = getattr(data, "components", None) or []
+    for row in rows:
+        comps = row.get("components") if isinstance(row, dict) else getattr(row, "components", None)
+        if not comps:
+            cid = row.get("custom_id") if isinstance(row, dict) else getattr(row, "custom_id", None)
+            if str(cid or "") == field:
+                value = row.get("value") if isinstance(row, dict) else getattr(row, "value", "")
+                return str(value or "")
+            continue
+        for comp in comps:
+            cid = comp.get("custom_id") if isinstance(comp, dict) else getattr(comp, "custom_id", None)
+            if str(cid or "") == field:
+                value = comp.get("value") if isinstance(comp, dict) else getattr(comp, "value", "")
+                return str(value or "")
+    return ""
+
+
+async def _edit_inbox_mail_with_remind_menu(
+    interaction,
+    result,
+    allowed_user_ids: set,
+    allowed_role_ids: Optional[set],
+) -> None:
+    response = getattr(interaction, "response", None)
+    payload = (result or {}).get("payload") or {}
+    view = None
+    try:
+        view = InboxMailView(
+            payload,
+            allowed_user_ids=allowed_user_ids,
+            allowed_role_ids=allowed_role_ids or set(),
+            include_remind_menu=True,
+        )
+    except Exception:
+        logger.exception("inbox-mail remind-menu view build failed")
+    if response is not None and view is not None:
+        try:
+            await response.edit_message(view=view)
+            return
+        except Exception:
+            logger.debug("inbox-mail remind-menu edit failed", exc_info=True)
+    text = str((result or {}).get("message_nl") or "Kies wanneer je herinnerd wilt worden.")
+    if response is None:
+        return
+    try:
+        await response.send_message(text, ephemeral=True)
+    except Exception:
+        logger.exception("inbox-mail remind-menu reply failed")
+
+
+async def _send_inbox_mail_eigen_modal(interaction, gmail_id: str) -> bool:
+    response = getattr(interaction, "response", None)
+    if response is None or InboxMailEigenTijdModal is None:
+        return False
+    try:
+        modal = InboxMailEigenTijdModal(gmail_id)
+        await response.send_modal(modal)
+        return True
+    except Exception:
+        logger.exception("inbox-mail custom-time modal failed")
+        return False
+
+
+# In-flight lock + post-success 30s seen (Discord retries). Send/archive
+# durability lives in inbox_mail consumed_codes (survives restart).
+_INBOX_MAIL_SEEN_INTERACTIONS: Dict[str, float] = {}
+_INBOX_MAIL_INFLIGHT: set = set()
+_INBOX_MAIL_INTERACTION_LOCK = threading.Lock()
+_INBOX_MAIL_CLICK_TTL_SECONDS = 30.0
+_GMAIL_KINDS = {"send_draft", "send", "reply", "archive"}
+
+
+def _inbox_mail_click_key(interaction, custom_id: str) -> str:
+    """Stable per button click, not per Discord interaction id."""
+    user = getattr(interaction, "user", None)
+    user_id = str(getattr(user, "id", "") or "")
+    message = getattr(interaction, "message", None)
+    message_id = str(getattr(message, "id", "") or "")
+    return f"{user_id}:{custom_id}:{message_id}"
+
+
+def _inbox_mail_fail_text() -> str:
+    try:
+        from plugins.platforms.discord.inbox_mail import CLICK_FAIL_NL
+        return CLICK_FAIL_NL
+    except Exception:
+        return "Dat is mislukt. Typ in #inbox wat je wilt."
+
+
+async def _ack_inbox_mail(interaction, text: str, *, ephemeral: bool = False, followup: bool = False) -> None:
+    if followup:
+        follow = getattr(interaction, "followup", None)
+        if follow is None:
+            return
+        try:
+            await follow.send(text)
+        except Exception:
+            logger.exception("inbox-mail followup failed")
+        return
+    response = getattr(interaction, "response", None)
+    if response is None:
+        return
+    try:
+        kwargs = {"ephemeral": True} if ephemeral else {}
+        await response.send_message(text, **kwargs)
+    except Exception:
+        logger.exception("inbox-mail ack failed")
+
+
+def _inbox_mail_action_kind(custom_id: str) -> str:
+    from plugins.platforms.discord.inbox_mail import (
+        EIGEN_VALUE,
+        OTHER_CODE,
+        REMIND_MENU_CODE,
+        _find_actie,
+        load_action_state,
+        parse_custom_id,
+    )
+
+    parsed = parse_custom_id(custom_id)
+    if not parsed:
+        return ""
+    gmail_id, code = parsed
+    if code in {OTHER_CODE, REMIND_MENU_CODE, EIGEN_VALUE}:
+        return code
+    payload = load_action_state(gmail_id)
+    if not payload:
+        return ""
+    actie = _find_actie(payload, code)
+    return str((actie or {}).get("kind") or "")
+
+
+async def _dispatch_inbox_mail_click(
+    interaction,
+    custom_id: str,
+    allowed_user_ids: set,
+    allowed_role_ids: Optional[set] = None,
+) -> bool:
+    """Handle an inboxmail: button/select/modal. Returns True if this interaction was ours."""
+    if not str(custom_id or "").startswith("inboxmail:"):
+        return False
+    click_key = _inbox_mail_click_key(interaction, custom_id)
+    now_mono = time.monotonic()
+    stale_before = now_mono - _INBOX_MAIL_CLICK_TTL_SECONDS
+    with _INBOX_MAIL_INTERACTION_LOCK:
+        for seen_id in [k for k, ts in _INBOX_MAIL_SEEN_INTERACTIONS.items() if ts < stale_before]:
+            _INBOX_MAIL_SEEN_INTERACTIONS.pop(seen_id, None)
+        if click_key in _INBOX_MAIL_SEEN_INTERACTIONS:
+            return True
+        if click_key in _INBOX_MAIL_INFLIGHT:
+            return True
+        _INBOX_MAIL_INFLIGHT.add(click_key)
+    response = getattr(interaction, "response", None)
+    is_done = getattr(response, "is_done", None)
+    if callable(is_done) and is_done():
+        with _INBOX_MAIL_INTERACTION_LOCK:
+            _INBOX_MAIL_INFLIGHT.discard(click_key)
+        return True
+    from plugins.platforms.discord.adapter_component_auth import _component_check_auth
+    if not _component_check_auth(interaction, allowed_user_ids, allowed_role_ids or set()):
+        with _INBOX_MAIL_INTERACTION_LOCK:
+            _INBOX_MAIL_INFLIGHT.discard(click_key)
+        if response is not None:
+            try:
+                await response.send_message("Je mag deze knop niet gebruiken.", ephemeral=True)
+            except Exception:
+                logger.debug("inbox-mail auth reject could not be acked", exc_info=True)
+        return True
+    used_followup = False
+    ok = False
+    text = "Ok."
+    try:
+        from plugins.platforms.discord.inbox_mail import (
+            EIGEN_VALUE,
+            REMIND_MENU_CODE,
+            handle_click,
+            handle_remind_choice,
+            parse_custom_id,
+        )
+
+        parsed = parse_custom_id(custom_id)
+        gmail_id, code = parsed if parsed else ("", "")
+        data = getattr(interaction, "data", None)
+        values = _inbox_mail_select_values(data)
+        modal_text = _inbox_mail_modal_text(data)
+        kind = _inbox_mail_action_kind(custom_id)
+        if kind in _GMAIL_KINDS and response is not None:
+            try:
+                await response.defer()
+                used_followup = True
+            except Exception:
+                logger.debug("inbox-mail defer failed", exc_info=True)
+
+        if code == REMIND_MENU_CODE:
+            keuze = values[0] if values else ""
+            if keuze == EIGEN_VALUE:
+                if await _send_inbox_mail_eigen_modal(interaction, gmail_id):
+                    ok = True
+                    return True
+                await _ack_inbox_mail(interaction, _inbox_mail_fail_text(), ephemeral=True)
+                return True
+            result = await asyncio.to_thread(handle_remind_choice, gmail_id, keuze)
+        elif code == EIGEN_VALUE:
+            result = await asyncio.to_thread(
+                handle_remind_choice, gmail_id, EIGEN_VALUE, eigen_tekst=modal_text
+            )
+        else:
+            result = await asyncio.to_thread(handle_click, custom_id)
+
+        ok = bool((result or {}).get("ok"))
+        if (result or {}).get("show_remind_menu"):
+            await _edit_inbox_mail_with_remind_menu(
+                interaction, result, allowed_user_ids, allowed_role_ids
+            )
+            return True
+        text = str((result or {}).get("message_nl") or "Ok.")
+    except Exception:
+        logger.exception("inbox-mail click failed (%s)", custom_id)
+        text = _inbox_mail_fail_text()
+        ok = False
+    finally:
+        with _INBOX_MAIL_INTERACTION_LOCK:
+            _INBOX_MAIL_INFLIGHT.discard(click_key)
+            if ok:
+                _INBOX_MAIL_SEEN_INTERACTIONS[click_key] = time.monotonic()
+    if response is None:
+        return True
+    try:
+        if used_followup:
+            await _ack_inbox_mail(interaction, text, followup=True)
+            return True
+        if callable(is_done) and is_done():
+            return True
+        await response.send_message(text)
+    except Exception:
+        logger.exception("inbox-mail click reply failed")
+    return True
 
 
 # ── Standalone (out-of-process) sender ────────────────────────────────────────
@@ -7014,6 +8075,14 @@ async def _standalone_send(
         import aiohttp
     except ImportError:
         return send_error("aiohttp not installed. Run: pip install aiohttp")
+
+    message, inbox_components, _inbox_payload = _maybe_inbox_mail_payload(message)
+
+    def _text_body(content: str) -> dict[str, Any]:
+        body: dict[str, Any] = {"content": content or ""}
+        if inbox_components:
+            body["components"] = inbox_components
+        return body
     token = (getattr(pconfig, "token", None) or "").strip()
     if not token:
         # Profile-scoped read: under multiplex the env may hold another profile's token.
@@ -7088,7 +8157,7 @@ async def _standalone_send(
             url = f"https://discord.com/api/v10/channels/{chat_id}/messages"
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30), **_sess_kw) as session:
             if message.strip() or not media_files:
-                async with session.post(url, headers=json_headers, json={"content": message}, **_req_kw) as resp:
+                async with session.post(url, headers=json_headers, json=_text_body(message), **_req_kw) as resp:
                     last_data, err = await _standalone_response_json_or_error(resp, "Discord API error")
                     if err:
                         return err
@@ -7101,7 +8170,7 @@ async def _standalone_send(
                     if caption_pending:
                         try:
                             async with session.post(
-                                url, headers=json_headers, json={"content": caption}, **_req_kw,
+                                url, headers=json_headers, json=_text_body(caption), **_req_kw,
                             ) as resp:
                                 if resp.status in {200, 201}:
                                     last_data = await _standalone_read_json_limited(
@@ -7229,6 +8298,7 @@ def _apply_yaml_config(yaml_cfg: dict, discord_cfg: dict) -> dict | None:
     _gate("ignored_channels", "DISCORD_IGNORED_CHANNELS", from_platform_extra=False)
     _gate("allowed_channels", "DISCORD_ALLOWED_CHANNELS", from_platform_extra=False)
     _gate("no_thread_channels", "DISCORD_NO_THREAD_CHANNELS", from_platform_extra=False)
+    _gate("auto_thread_channels", "DISCORD_AUTO_THREAD_CHANNELS", from_platform_extra=False)
     # history_backfill: recover mention-gated channel messages between bot turns.
     if "history_backfill" in discord_cfg:
         seeded_extra["history_backfill"] = discord_cfg["history_backfill"]

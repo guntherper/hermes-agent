@@ -44,6 +44,17 @@ _ensure_discord_mock()
 from plugins.platforms.discord.adapter import DiscordAdapter
 
 
+def test_unicode_and_named_thumbs_map_to_same_text():
+    """Discord unicode emoji.name is the character itself; both keys must resolve.
+
+    Named reactions (thumbsup/+1) and the unicode thumbs must produce the
+    same feedback text so ordinary 👍/👎 reactions are not dropped.
+    """
+    mapping = DiscordAdapter._REACTION_EMOJI_TEXT
+    assert mapping["👍"] == mapping["thumbsup"] == "👍"
+    assert mapping["👎"] == mapping["thumbsdown"] == "👎"
+
+
 class FakeTree:
     def __init__(self):
         self.commands = {}
@@ -139,5 +150,59 @@ async def test_reactions_disabled_via_env(adapter, monkeypatch):
     raw_message.remove_reaction.assert_not_awaited()
     # Response should still be sent
     adapter.send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_reaction_passes_guild_when_guild_id_present(adapter):
+    """Role checks need the guild object, not guild=None."""
+    guild = SimpleNamespace(id=555)
+    adapter._client.get_guild = MagicMock(return_value=guild)
+    channel = SimpleNamespace()
+    reacted = SimpleNamespace(
+        author=adapter._client.user,
+        channel=channel,
+        created_at=None,
+    )
+
+    async def _fetch(_mid):
+        return reacted
+
+    channel.fetch_message = _fetch
+    adapter._client.get_channel = MagicMock(return_value=channel)
+    adapter._is_allowed_user = MagicMock(return_value=True)
+    adapter.handle_message = AsyncMock()
+    adapter._reaction_handler = None
+
+    payload = SimpleNamespace(
+        user_id="42",
+        emoji=SimpleNamespace(name="👍"),
+        channel_id="123",
+        message_id="456",
+        guild_id="555",
+        member=SimpleNamespace(display_name="Gunther"),
+    )
+    await adapter._on_platform_reaction_add(payload)
+    kwargs = adapter._is_allowed_user.call_args.kwargs
+    assert kwargs.get("guild") is guild
+    adapter.handle_message.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_other_emoji_fires_observer_hook(adapter):
+    """Non-thumbs emoji still notify the observer, then stop."""
+    handler = AsyncMock()
+    adapter._reaction_handler = handler
+    adapter.handle_message = AsyncMock()
+    payload = SimpleNamespace(
+        user_id="42",
+        emoji=SimpleNamespace(name="🎉"),
+        channel_id="123",
+        message_id="456",
+        guild_id="555",
+        member=None,
+    )
+    await adapter._on_platform_reaction_add(payload)
+    handler.assert_awaited_once()
+    adapter.handle_message.assert_not_awaited()
 
 

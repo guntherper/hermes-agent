@@ -156,7 +156,7 @@ class _EmbeddedCuaDaemon:
         # The private daemon owns the cursor overlay, so the overlay policy must apply to this long-lived serve
         # process, not only its MCP proxy. Appended BEFORE the macOS app-launch wrapping so the flag travels inside
         # `open ... --args` with the rest of the serve args.
-        return _driver._mcp_args_with_overlay_flag(serve_args, driver_cmd=self._command)
+        return _driver._mcp_args_with_launch_flags(serve_args, driver_cmd=self._command)
 
     def start(self) -> None:
         if self._running:

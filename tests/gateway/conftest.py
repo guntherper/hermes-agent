@@ -282,12 +282,14 @@ def _ensure_discord_mock() -> None:
             self.children.clear()
 
     class _FakeSelect:
-        def __init__(self, *, placeholder=None, options=None, custom_id=None, **_):
+        def __init__(self, *, placeholder=None, options=None, custom_id=None, row=None, **_):
             self.placeholder = placeholder
             self.options = options or []
             self.custom_id = custom_id
             self.callback = None
             self.disabled = False
+            self.type = 3  # ComponentType.select
+            self.row = row
 
     class _FakeButton:
         def __init__(self, *, label=None, style=None, custom_id=None, emoji=None,
@@ -301,6 +303,7 @@ def _ensure_discord_mock() -> None:
             self.row = row
             self.sku_id = sku_id
             self.callback = None
+            self.type = 2  # ComponentType.button
 
     class _FakeSelectOption:
         def __init__(self, *, label=None, value=None, description=None, **_):
@@ -308,6 +311,23 @@ def _ensure_discord_mock() -> None:
             self.value = value
             self.description = description
     discord_mod.SelectOption = _FakeSelectOption
+
+    class _FakeModal:
+        def __init_subclass__(cls, **kwargs):
+            super().__init_subclass__()
+            cls._modal_title = kwargs.get("title")
+
+        def __init__(self, *args, **kwargs):
+            self.custom_id = kwargs.get("custom_id")
+            self.timeout = kwargs.get("timeout")
+            self.title = kwargs.get("title") or getattr(self, "_modal_title", None)
+
+    class _FakeTextInput:
+        def __init__(self, *args, **kwargs):
+            self.label = kwargs.get("label")
+            self.custom_id = kwargs.get("custom_id")
+            self.required = kwargs.get("required", True)
+            self.max_length = kwargs.get("max_length")
 
     # AudioSource: real class so VoiceMixer(discord.AudioSource) can subclass
     # it cleanly in tests.  MagicMock auto-attributes would make is_opus()
@@ -325,8 +345,11 @@ def _ensure_discord_mock() -> None:
         View=_FakeView,
         Select=_FakeSelect,
         Button=_FakeButton,
+        Modal=_FakeModal,
+        TextInput=_FakeTextInput,
         button=lambda *a, **k: (lambda fn: fn),
     )
+    discord_mod.ComponentType = SimpleNamespace(button=2, select=3)
     discord_mod.ButtonStyle = SimpleNamespace(
         success=1, primary=2, secondary=2, danger=3,
         green=1, grey=2, blurple=2, red=3,

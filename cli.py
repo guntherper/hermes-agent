@@ -501,6 +501,145 @@ def _run_cleanup(*, notify_session_finalize: bool = True):
         _cleanup_in_progress = False
 
 
+def _apply_await_async_flag(cli, await_async, *, one_shot: bool) -> None:
+    """Attach ``--await-async`` to the CLI instance, or ignore it.
+
+    Interactive/gateway runs log one debug line and leave the flag unset so
+    shutdown still interrupt_all()s immediately.
+    """
+    if await_async is None:
+        return
+    if not one_shot:
+        logger.debug("--await-async ignored outside one-shot (-q) mode")
+        return
+    cli._await_async_minutes = await_async
+
+
+def _await_async_timeout_seconds(minutes) -> float:
+    try:
+        return max(0.0, float(minutes) * 60.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _await_async_session_id(cli) -> str:
+    agent = getattr(cli, "agent", None)
+    return str(
+        getattr(agent, "session_id", None)
+        or getattr(cli, "session_id", None)
+        or ""
+    )
+
+
+def _event_matches_await_session(evt: dict, session_id: str) -> bool:
+    if not session_id:
+        return True
+    return session_id in {
+        str(evt.get("session_key") or ""),
+        str(evt.get("parent_session_id") or ""),
+        str(evt.get("origin_ui_session_id") or ""),
+        str(evt.get("origin_session_id") or ""),
+    }
+
+
+def _drain_async_completion_events(session_id: str) -> list:
+    """Take matching async-delegation events off the shared completion queue.
+
+    Non-matching events (terminal watchers, other sessions) are put back.
+    One-shot CLI is the only consumer at this point in the process lifetime.
+    """
+    from queue import Empty
+
+    from tools.process_registry import process_registry
+
+    collected = []
+    leftover = []
+    q = process_registry.completion_queue
+    while True:
+        try:
+            evt = q.get_nowait()
+        except Empty:
+            break
+        except Exception:
+            break
+        if (
+            isinstance(evt, dict)
+            and evt.get("type") == "async_delegation"
+            and _event_matches_await_session(evt, session_id)
+        ):
+            collected.append(evt)
+        else:
+            leftover.append(evt)
+    for evt in leftover:
+        try:
+            q.put_nowait(evt)
+        except Exception:
+            pass
+    return collected
+
+
+def _format_awaited_async_output(evt: dict) -> str:
+    results = evt.get("results")
+    if evt.get("is_batch") or isinstance(results, list):
+        parts = []
+        for item in sorted(results or [], key=lambda r: r.get("task_index", 0) if isinstance(r, dict) else 0):
+            if not isinstance(item, dict):
+                continue
+            body = item.get("summary") or item.get("error") or ""
+            if body:
+                parts.append(str(body).rstrip())
+        return "\n\n".join(parts)
+    body = evt.get("summary") or evt.get("error") or ""
+    return str(body).rstrip() if body else ""
+
+
+def _wait_for_oneshot_async_delegations(cli) -> None:
+    """After the one-shot answer, wait for this session's async subagents.
+
+    No-op when ``--await-async`` is off or nothing is live (no sleep). On
+    timeout, warn on stderr; ``interrupt_all`` in ``_run_cleanup`` still
+    runs afterwards as the safety net.
+    """
+    timeout_min = getattr(cli, "_await_async_minutes", None)
+    if timeout_min is None:
+        return
+
+    from tools.async_delegation import wait_until_idle_for_session
+
+    session_id = _await_async_session_id(cli)
+    selectors = {}
+    if session_id:
+        selectors = {"session_key": session_id, "parent_session_id": session_id}
+    # No early return when already idle: a child can finish between the final
+    # parent answer and this waiter, so its completion event sits in the queue
+    # un-drained. Always drain; wait_until_idle sleeps zero when idle.
+
+    timed_out, remaining = wait_until_idle_for_session(
+        timeout_s=_await_async_timeout_seconds(timeout_min),
+        poll_interval_s=0.5,
+        **selectors,
+    )
+    events = _drain_async_completion_events(session_id)
+    formatted = [_format_awaited_async_output(evt) for evt in events]
+    chunks = [text for text in formatted if text]
+    if chunks:
+        print()
+        print("\n\n".join(chunks))
+        try:
+            sys.stdout.flush()
+        except Exception:
+            pass
+    if timed_out:
+        print(
+            f"--await-async: timeout na {timeout_min} min, {remaining} delegatie(s) gedood bij afsluiten",
+            file=sys.stderr,
+        )
+        try:
+            sys.stderr.flush()
+        except Exception:
+            pass
+
+
 def _reset_terminal_input_modes_on_exit() -> None:
     """Disable focus reporting + mouse tracking on TUI exit (best-effort).
 
@@ -1697,6 +1836,7 @@ def main(
     output_format: str = "text",
     ignore_user_config: bool = False,
     ignore_rules: bool = False,
+    await_async: Optional[int] = None,
 ):
     """
     Hermes Agent CLI - Interactive AI Assistant
@@ -1765,6 +1905,7 @@ def main(
         quiet = True
     cli = _build_cli_from_args(model, toolsets, provider, reasoning, api_key, base_url, max_turns, run_budget,
                                verbose, compact, resume, checkpoints, pass_session_id, ignore_rules, skills)
+    _apply_await_async_flag(cli, await_async, one_shot=bool(query or image))
 
     # Join the background worktree creation before anything consumes TERMINAL_CWD.
     # A requested worktree whose setup failed aborts: never silently run without isolation.

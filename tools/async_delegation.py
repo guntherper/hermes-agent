@@ -857,6 +857,51 @@ def has_live_for_session(session_key: str = "", origin_ui_session_id: str = "", 
     return bool(_session_records(_LIVE_STATES, session_key, origin_ui_session_id, parent_session_id))
 
 
+def live_count_for_session(
+    session_key: str = "",
+    origin_ui_session_id: str = "",
+    parent_session_id: str = "",
+) -> int:
+    """Number of live async units owned by one session.
+
+    With no selectors, counts every live unit in this process (one-shot CLI
+    fallback when the session id has not settled).
+    """
+    if not session_key and not origin_ui_session_id and not parent_session_id:
+        return active_count()
+    return len(_session_records(_LIVE_STATES, session_key, origin_ui_session_id, parent_session_id))
+
+
+def wait_until_idle_for_session(
+    session_key: str = "",
+    origin_ui_session_id: str = "",
+    parent_session_id: str = "",
+    *,
+    timeout_s: float,
+    poll_interval_s: float = 0.5,
+) -> tuple[bool, int]:
+    """Sleep-poll until this session has no live async units, or timeout.
+
+    Returns ``(timed_out, live_remaining)``. Does not sleep when already idle.
+    ``interrupt_all`` is intentionally NOT called here — shutdown cleanup is
+    the safety net.
+    """
+    interval = 0.5 if poll_interval_s <= 0 else float(poll_interval_s)
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    while True:
+        remaining = live_count_for_session(
+            session_key=session_key,
+            origin_ui_session_id=origin_ui_session_id,
+            parent_session_id=parent_session_id,
+        )
+        if remaining == 0:
+            return False, 0
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return True, remaining
+        time.sleep(min(interval, left))
+
+
 def _new_delegation_id() -> str:
     return f"deleg_{uuid.uuid4().hex[:8]}"
 
