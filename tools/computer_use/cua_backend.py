@@ -69,6 +69,15 @@ def _cua_telemetry_disabled() -> bool:
     """True unless ``computer_use.cua_telemetry`` opts in (unreadable config fails SAFE toward disabling)."""
     return not bool(_computer_use_cfg().get("cua_telemetry", False))
 
+def _cua_experimental_history() -> bool:
+    """True when Hermes should admit cua-driver Computer History on launch.
+
+    Reads ``computer_use.experimental_history`` (default False). Capture
+    still stays off until ``cua-driver history enable`` has been run;
+    this flag only admits the encrypted local preview on each daemon.
+    """
+    return bool(_computer_use_cfg().get("experimental_history", False))
+
 def _cua_configured_permission_mode() -> str:
     """``computer_use.permission_mode``: ``standard`` (default) or ``bounded``; unknown values fall closed to
     ``standard``. ``unrestricted`` is deliberately NOT a config value — it stays tied to the per-session YOLO

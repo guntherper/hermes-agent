@@ -7,7 +7,7 @@ discord.py's sender thread while children change on the asyncio loop, hence the 
 
 import logging
 import threading
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, List, Optional, Union
 
 import discord
 
@@ -75,6 +75,36 @@ class MixerChild:
         return samples
 
 
+class _LivePcmSpeechChild:
+    """Mixer child that pulls Discord-native frames from a streaming source."""
+
+    name = "streaming-tts"
+    is_speech = True
+    loop = False
+
+    def __init__(self, source, *, gain: float = 1.0):
+        self._source = source
+        self.gain = float(gain)
+        self._finished = False
+
+    @property
+    def finished(self) -> bool:
+        return self._finished
+
+    def read_frame(self):
+        if self._finished:
+            return None
+        raw = self._source.read()
+        if not raw:
+            self._finished = True
+            return None
+        np = _require_numpy()
+        samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32)
+        if self.gain != 1.0:
+            samples = samples * self.gain
+        return samples
+
+
 class VoiceMixer(discord.AudioSource):
     """Continuous ``discord.AudioSource`` mixing N children: :meth:`set_ambient` installs the
     looping idle bed, :meth:`play_speech` layers a one-shot clip over it (ducking the bed).
@@ -87,7 +117,7 @@ class VoiceMixer(discord.AudioSource):
                  duck_release_ms: int = 400):
         self._lock = threading.Lock()
         self._ambient: Optional[MixerChild] = None
-        self._speech: list[MixerChild] = []
+        self._speech: list[MixerChild | _LivePcmSpeechChild] = []
         self._ambient_gain, self._duck_gain, self._speech_gain = float(ambient_gain), float(duck_gain), float(speech_gain)
         # When speech ends, ramp the ambient back up over this many frames instead of jumping.
         self._duck_release_frames = max(1, duck_release_ms // FRAME_LENGTH_MS)
@@ -128,6 +158,23 @@ class VoiceMixer(discord.AudioSource):
         with self._lock:
             self._speech.clear()
             self._begin_duck_release_locked()
+
+    def play_speech_source(self, source, *, gain: Optional[float] = None) -> None:
+        """Layer a live PCM source (``read()`` → 20 ms Discord frames) as speech.
+
+        Used by streaming TTS so sentence chunks append to one child instead of
+        overlapping via repeated ``play_speech`` calls.
+        """
+        child = _LivePcmSpeechChild(
+            source,
+            gain=self._speech_gain if gain is None else float(gain),
+        )
+        with self._lock:
+            self._speech.append(child)
+            self._speech_active = True
+            self._duck_release_left = 0
+            if self._ambient is not None:
+                self._ambient.gain = self._duck_gain
 
     def _begin_duck_release_locked(self) -> None:
         self._speech_active = False

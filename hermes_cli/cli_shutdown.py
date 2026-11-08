@@ -378,6 +378,11 @@ def _finalize_single_query(cli) -> None:
         clear_status()
     try:
         try:
+            from cli import _wait_for_oneshot_async_delegations
+            _wait_for_oneshot_async_delegations(cli)
+        except Exception:
+            logger.debug("one-shot async-delegation wait failed", exc_info=True)
+        try:
             _flush_one_shot_session_store(cli)
         except Exception:
             logger.debug("one-shot session store flush failed", exc_info=True)

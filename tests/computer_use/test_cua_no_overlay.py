@@ -121,7 +121,7 @@ class TestDriverSupportsNoOverlay:
         from unittest.mock import MagicMock
         with patch("subprocess.run") as mock_run:
             mock_run.return_value = MagicMock(stdout="--no-overlay in help", stderr="")
-            cua_backend_driver._cua_driver_supports_no_overlay.cache_clear()
+            cua_backend_driver._cua_driver_help_text.cache_clear()
             cua_backend_driver._cua_driver_supports_no_overlay("cua-driver")
             kwargs = mock_run.call_args.kwargs
             assert "env" in kwargs, (
@@ -173,7 +173,7 @@ class TestMcpInvocationUsesResolvedCommand:
                  cua_backend_driver, "_cua_driver_supports_no_overlay",
                  return_value=True,
              ) as mock_probe:
-            cua_backend_driver._cua_driver_supports_no_overlay.cache_clear()
+            cua_backend_driver._cua_driver_help_text.cache_clear()
             cmd, _args = _resolve_mcp_invocation("/usr/bin/cua-driver")
         assert cmd == "/opt/relocated/cua-driver"
         # The support probe must be called with the manifest-resolved
@@ -193,11 +193,11 @@ class TestMcpInvocationUsesResolvedCommand:
                  side_effect=lambda cmd: cmd == "/opt/relocated/cua-driver",
              ):
             # System binary does NOT support, manifest binary DOES.
-            args = cua_backend_driver._mcp_args_with_overlay_flag(
+            args = cua_backend_driver._mcp_args_with_launch_flags(
                 ["mcp"], driver_cmd="/usr/bin/cua-driver",
             )
             assert "--no-overlay" not in args
-            args = cua_backend_driver._mcp_args_with_overlay_flag(
+            args = cua_backend_driver._mcp_args_with_launch_flags(
                 ["mcp"], driver_cmd="/opt/relocated/cua-driver",
             )
             assert "--no-overlay" in args
@@ -207,13 +207,13 @@ class TestMcpArgsOverlayFlag:
     def test_appended_when_enabled_and_supported(self):
         with patch.object(cua_backend, "_cua_no_overlay", return_value=True), \
              patch.object(cua_backend_driver, "_cua_driver_supports_no_overlay", return_value=True):
-            result = cua_backend_driver._mcp_args_with_overlay_flag(["mcp"])
+            result = cua_backend_driver._mcp_args_with_launch_flags(["mcp"])
             assert result == ["mcp", "--no-overlay"]
 
     def test_not_appended_when_disabled(self):
         with patch.object(cua_backend, "_cua_no_overlay", return_value=False), \
              patch.object(cua_backend_driver, "_cua_driver_supports_no_overlay", return_value=True):
-            result = cua_backend_driver._mcp_args_with_overlay_flag(["mcp"])
+            result = cua_backend_driver._mcp_args_with_launch_flags(["mcp"])
             assert result == ["mcp"]
 
 
@@ -221,7 +221,7 @@ class TestMcpArgsOverlayFlag:
         original = ["mcp"]
         with patch.object(cua_backend, "_cua_no_overlay", return_value=True), \
              patch.object(cua_backend_driver, "_cua_driver_supports_no_overlay", return_value=True):
-            result = cua_backend_driver._mcp_args_with_overlay_flag(original)
+            result = cua_backend_driver._mcp_args_with_launch_flags(original)
             assert "--no-overlay" in result
             assert "--no-overlay" not in original
 
