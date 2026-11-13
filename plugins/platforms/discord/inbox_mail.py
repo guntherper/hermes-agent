@@ -1134,11 +1134,183 @@ def _handle_drive_click(
     )
 
 
+def _iso_datetime(value: str) -> datetime:
+    text = str(value or "").strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    parsed = datetime.fromisoformat(text)
+    if parsed.tzinfo is None:
+        raise ValueError("tijdzone ontbreekt")
+    return parsed
+
+
+def _nl_stamp(moment: datetime) -> str:
+    local = moment.astimezone(_BRUSSELS)
+    dagen = ["maandag", "dinsdag", "woensdag", "donderdag", "vrijdag", "zaterdag", "zondag"]
+    return (
+        f"{dagen[local.weekday()]} {local.day} {_MAANDEN_NL[local.month - 1]} "
+        f"{local.year}, {local:%H:%M}"
+    )
+
+
+def _schedule_slots(actie: Dict[str, Any]) -> List[Dict[str, Any]]:
+    slots: List[Dict[str, Any]] = []
+    raw = actie.get("datums")
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, str) and item.strip():
+                slots.append({
+                    "datum": item.strip(),
+                    "duur_minuten": actie.get("duur_minuten"),
+                    "einde": actie.get("einde"),
+                })
+            elif isinstance(item, dict) and str(item.get("datum") or "").strip():
+                slots.append(item)
+    datum = str(actie.get("datum") or "").strip()
+    if datum and not any(str(slot.get("datum") or "").strip() == datum for slot in slots):
+        slots.insert(0, {
+            "datum": datum,
+            "duur_minuten": actie.get("duur_minuten"),
+            "einde": actie.get("einde"),
+        })
+    return slots
+
+
+def _slot_end(slot: Dict[str, Any], start: datetime) -> Optional[datetime]:
+    einde = str(slot.get("einde") or "").strip()
+    if einde:
+        return _iso_datetime(einde)
+    raw = slot.get("duur_minuten")
+    if raw is None or str(raw).strip() == "":
+        return None
+    minutes = int(raw)
+    if minutes <= 0:
+        return None
+    return start + timedelta(minutes=minutes)
+
+
+def _start_matches(requested: datetime, got: str) -> bool:
+    parsed = _iso_datetime(got)
+    want = requested.astimezone(_BRUSSELS).replace(second=0, microsecond=0)
+    have = parsed.astimezone(_BRUSSELS).replace(second=0, microsecond=0)
+    return want == have
+
+
+def _default_calendar_runner(event: Dict[str, Any]) -> Any:
+    argv = [
+        "calendar", "create",
+        "--summary", str(event.get("summary") or ""),
+        "--start", str(event.get("start") or ""),
+        "--end", str(event.get("end") or ""),
+    ]
+    location = str(event.get("location") or "").strip()
+    if location:
+        argv.extend(["--location", location])
+    description = str(event.get("description") or "").strip()
+    if description:
+        argv.extend(["--description", description])
+    return _run_json_process(
+        ["python3", str(GAPI), *argv],
+        GMAIL_TIMEOUT_SECONDS,
+        "agenda",
+    )
+
+
+def _handle_schedule_click(
+    payload: Dict[str, Any],
+    actie: Dict[str, Any],
+    code: str,
+    label: str,
+    calendar_runner: Optional[Callable[[Dict[str, Any]], Any]],
+) -> Dict[str, Any]:
+    slots = _schedule_slots(actie)
+    if not slots:
+        return _result(
+            ok=False,
+            mutated=False,
+            message_nl="Geen datum in de actie. Niets geboekt.",
+        )
+    prepared: List[Tuple[datetime, datetime, Dict[str, Any]]] = []
+    for slot in slots:
+        try:
+            start = _iso_datetime(str(slot.get("datum") or ""))
+            end = _slot_end(slot, start)
+        except (TypeError, ValueError):
+            return _result(
+                ok=False,
+                mutated=False,
+                message_nl="De datum in de actie is onleesbaar. Niets geboekt.",
+            )
+        if end is None or end <= start:
+            return _result(
+                ok=False,
+                mutated=False,
+                message_nl="Geen duur bij de datum. Niets geboekt.",
+            )
+        prepared.append((start, end, slot))
+
+    runner = calendar_runner or _default_calendar_runner
+    titel = str(actie.get("titel") or label).strip() or label
+    booked: List[Dict[str, Any]] = []
+    for start, end, slot in prepared:
+        event = {
+            "summary": str(slot.get("titel") or titel),
+            "start": start.isoformat(),
+            "end": end.isoformat(),
+            "location": str(slot.get("locatie") or actie.get("locatie") or "").strip(),
+            "description": str(slot.get("omschrijving") or actie.get("omschrijving") or "").strip(),
+        }
+        try:
+            readback = runner(event)
+        except Exception:
+            logger.exception("inbox-mail agenda-klik mislukt")
+            if booked:
+                _mark_consumed(payload, code)
+            return _result(
+                ok=False,
+                mutated=bool(booked),
+                message_nl=CLICK_FAIL_NL,
+                readback=booked,
+            )
+        if not isinstance(readback, dict):
+            readback = {}
+        event_id = str(readback.get("id") or "").strip()
+        got_start = str(readback.get("start") or "").strip()
+        if not event_id or not got_start or not _start_matches(start, got_start):
+            if booked:
+                _mark_consumed(payload, code)
+            return _result(
+                ok=False,
+                mutated=bool(booked),
+                message_nl="Agenda gaf de tijd niet terug. Niet als geboekt gemeld.",
+                readback=booked,
+            )
+        booked.append(readback)
+
+    _mark_consumed(payload, code)
+    lines = ["In de agenda gezet."]
+    for item in booked:
+        try:
+            lines.append(_nl_stamp(_iso_datetime(str(item.get("start") or ""))))
+        except ValueError:
+            lines.append(str(item.get("start") or ""))
+        link = str(item.get("htmlLink") or "").strip()
+        if link:
+            lines.append(link)
+    return _result(
+        ok=True,
+        mutated=True,
+        message_nl="\n".join(lines),
+        readback=booked,
+    )
+
+
 def handle_click(
     custom_id: str,
     *,
     gmail_runner: Optional[Callable[[List[str]], Any]] = None,
     drive_runner: Optional[Callable[[Dict[str, Any], Dict[str, Any]], Any]] = None,
+    calendar_runner: Optional[Callable[[Dict[str, Any]], Any]] = None,
     now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     parsed = parse_custom_id(custom_id)
@@ -1220,6 +1392,9 @@ def handle_click(
             components=components,
             payload=payload,
         )
+
+    if kind == "schedule":
+        return _handle_schedule_click(payload, actie, code, label, calendar_runner)
 
     if kind == "custom":
         concept = payload.get("concept") or {}

@@ -1832,3 +1832,93 @@ def test_inbox_mail_state_dir_uses_home_not_hardcoded(tmp_path, monkeypatch):
     drive = mod._drive_script()
     assert "/home/gunther" not in str(drive)
     assert drive == tmp_path / ".hermes" / "scripts" / "inbox_mail_drive.py"
+
+
+def _schedule_payload():
+    return {
+        "gmail_id": "ortho01",
+        "acties": [
+            {
+                "code": "ortho-agenda",
+                "label": "Afspraak in agenda",
+                "kind": "schedule",
+                "datum": "2027-01-05T10:40:00+01:00",
+                "duur_minuten": 20,
+                "titel": "Ortho Dusart",
+                "datums": [
+                    "2027-01-05T10:40:00+01:00",
+                    "2027-01-19T14:00:00+01:00",
+                ],
+            }
+        ],
+    }
+
+
+def test_schedule_click_books_every_date_and_reads_time_back(tmp_path, monkeypatch):
+    mod = _inbox_mod(tmp_path, monkeypatch)
+    mod.save_action_state(_schedule_payload())
+    calls = []
+
+    def runner(event):
+        calls.append(event)
+        return {
+            "id": f"ev-{len(calls)}",
+            "start": event["start"],
+            "end": event["end"],
+            "htmlLink": f"https://calendar.example/{len(calls)}",
+        }
+
+    result = handle_click(
+        "inboxmail:ortho01:ortho-agenda",
+        calendar_runner=runner,
+        gmail_runner=lambda argv: (_ for _ in ()).throw(AssertionError(argv)),
+    )
+    assert result["ok"] is True
+    assert result["mutated"] is True
+    assert len(calls) == 2
+    assert calls[0]["start"].startswith("2027-01-05T10:40")
+    assert calls[0]["end"].startswith("2027-01-05T11:00")
+    assert calls[1]["start"].startswith("2027-01-19T14:00")
+    assert "5 januari 2027, 10:40" in result["message_nl"]
+    assert "19 januari 2027, 14:00" in result["message_nl"]
+    assert "https://calendar.example/1" in result["message_nl"]
+    assert not result["message_nl"].startswith("Ok,")
+    again = handle_click("inboxmail:ortho01:ortho-agenda", calendar_runner=runner)
+    assert again["ok"] is False
+    assert len(calls) == 2
+
+
+def test_schedule_without_date_does_not_pretend(tmp_path, monkeypatch):
+    mod = _inbox_mod(tmp_path, monkeypatch)
+    mod.save_action_state({
+        "gmail_id": "nodate",
+        "acties": [{"code": "boek", "label": "Zet in agenda", "kind": "schedule"}],
+    })
+    result = handle_click(
+        "inboxmail:nodate:boek",
+        calendar_runner=lambda event: (_ for _ in ()).throw(AssertionError(event)),
+    )
+    assert result["ok"] is False
+    assert result["mutated"] is False
+    assert "Ok," not in result["message_nl"]
+    assert "geen datum" in result["message_nl"].lower()
+
+
+def test_schedule_without_duration_books_nothing(tmp_path, monkeypatch):
+    mod = _inbox_mod(tmp_path, monkeypatch)
+    mod.save_action_state({
+        "gmail_id": "noduur",
+        "acties": [{
+            "code": "boek",
+            "label": "Zet in agenda",
+            "kind": "schedule",
+            "datum": "2027-01-19T14:00:00+01:00",
+        }],
+    })
+    result = handle_click(
+        "inboxmail:noduur:boek",
+        calendar_runner=lambda event: (_ for _ in ()).throw(AssertionError(event)),
+    )
+    assert result["ok"] is False
+    assert result["mutated"] is False
+    assert "duur" in result["message_nl"].lower()
