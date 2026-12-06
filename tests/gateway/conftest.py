@@ -334,9 +334,17 @@ def _ensure_discord_mock() -> None:
     discord_mod.AudioSource = _FakeAudioSource
 
     class _FakeModal(_FakeView):
+        # discord.py accepteert `title=` als class-keyword bij __init_subclass__;
+        # de lokale InboxMailEigenTijdModal gebruikt dat. Zonder deze hook faalt
+        # de class-definitie al bij het importeren van de adapter.
+        def __init_subclass__(cls, **kwargs):
+            super().__init_subclass__()
+            cls._modal_title = kwargs.get("title")
+
         def __init__(self, *, title=None, timeout=None, custom_id=None):
             super().__init__(timeout=timeout)
-            self.title = title
+            self.title = title or getattr(self, "_modal_title", None)
+            self.custom_id = custom_id
 
     class _FakeTextInput:
         def __init__(self, *, label=None, placeholder=None, min_length=None, max_length=None, **_):

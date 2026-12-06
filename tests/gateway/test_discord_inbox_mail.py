@@ -678,7 +678,8 @@ def test_plain_message_has_no_components():
 
 
 def test_inbox_mail_view_is_persistent_and_uses_component_auth():
-    from plugins.platforms.discord.adapter import InboxMailView, _component_check_auth
+    from plugins.platforms.discord.adapter import InboxMailView
+    from plugins.platforms.discord.adapter_component_auth import _component_check_auth
 
     payload = parse_action_blocks(CAMERA_TEXT)[0]
     view = InboxMailView(
